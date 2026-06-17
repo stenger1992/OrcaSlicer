@@ -655,6 +655,10 @@ private:
     void discover_extra_elements();
     void gradual_infill();
     void _generate_support_material();
+    // Reassign the ExtrusionRole of all support built
+    // up on top of an object
+    void reassign_on_object_support(ExtrusionRole new_role);
+
     FillAdaptive::RegionOctrees prepare_adaptive_infill_data(
         const std::vector<std::pair<const Surface*, const Layer*>>& surfaces_w_layer) const;
     FillLightning::GeneratorPtr prepare_lightning_infill_data();
