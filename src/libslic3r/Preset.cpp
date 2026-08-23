@@ -1216,6 +1216,8 @@ static std::vector<std::string> s_Preset_print_options{
     "wall_sequence",
     "is_infill_first",
     "sparse_infill_density",
+    "max_infill_bridge_length",
+    "sparse_infill_top_offset",
     "fill_multiline",
     "adaptive_infill_mode",
     "adaptive_infill_interior_density",
