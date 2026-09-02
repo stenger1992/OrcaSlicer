@@ -198,12 +198,15 @@ void TextureDisplacementBakeJob::finalize(bool canceled, std::exception_ptr &ept
             // nowhere near - it has moved by the relief depth. Nothing to do when the topology is intact:
             // triangle i is still triangle i, so the paint is already exactly right and carrying it at all
             // could only lose detail.
-            std::array<TriangleSelector::TriangleSplittingData, 4> before;
+            // Paint-on ironing is the fifth channel. Without it a bake that changed the topology left
+            // ironing_facets indexed against the old triangles, so the wrong faces would be ironed.
+            std::array<TriangleSelector::TriangleSplittingData, 5> before;
             if (topology_changed) {
                 before[0] = volume->supported_facets.get_data();
                 before[1] = volume->seam_facets.get_data();
                 before[2] = volume->mmu_segmentation_facets.get_data();
                 before[3] = volume->fuzzy_skin_facets.get_data();
+                before[4] = volume->ironing_facets.get_data();
             }
 
             volume->set_mesh(std::move(m_results[i].mesh));
@@ -211,9 +214,10 @@ void TextureDisplacementBakeJob::finalize(bool canceled, std::exception_ptr &ept
             volume->calculate_convex_hull();
 
             if (topology_changed) {
-                const std::array<FacetsAnnotation *, 4> target{ &volume->supported_facets, &volume->seam_facets,
+                const std::array<FacetsAnnotation *, 5> target{ &volume->supported_facets, &volume->seam_facets,
                                                                 &volume->mmu_segmentation_facets,
-                                                                &volume->fuzzy_skin_facets };
+                                                                &volume->fuzzy_skin_facets,
+                                                                &volume->ironing_facets };
                 for (size_t ch = 0; ch < target.size(); ++ch) {
                     const std::vector<uint8_t> state =
                         transfer_facet_paint(input.base_mesh, before[ch], volume->mesh().its);
