@@ -666,12 +666,20 @@ std::vector<PaintedInterval> exact_painted_intervals(const std::vector<Vec2d> &l
   return intervals;
 }
 
+// Corners sharper than this angle attract the seam. Configured by seam_angle_threshold, whose default matches
+// SeamPlacer::sharp_angle_snapping_threshold. The setting stops at 1 degree; the clamp guards the aligned
+// blending below, which divides by this, against a hand edited config that goes lower.
+float sharp_angle_threshold_rad(int degrees) {
+  return std::max(1.0f, float(degrees)) * float(PI) / 180.0f;
+}
+
 // Build SeamCandidates for each vertex of the perimeter polygon and attach them to a shared Perimeter.
 // For each vertex: computes position, angle, and type (Enforcer / Blocker / Neutral).
 // When Precise Seam modifiers are present: inserts strong seam point,
 // oversamples enforcer edges, applies weak modifiers, marks one enforced point as central for alignment.
 void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const LayerRegion *region,
-                               const GlobalModelInfo &global_model_info, PrintObjectSeamData::LayerSeams &result,
+                               const GlobalModelInfo &global_model_info, float sharp_angle_threshold,
+                               PrintObjectSeamData::LayerSeams &result,
                                PreciseSeam::PreciseSeamWarnings* warnings = nullptr,
                                std::optional<bool> boundary_hole = std::nullopt) {
   if (orig_polygon.size() == 0) {
@@ -938,8 +946,7 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
       for (size_t point_idx = longest_patch.first; point_idx != longest_patch.second;
            point_idx = next_index(point_idx)) {
         viable_points_indices.push_back(point_idx);
-        if (std::abs(result.points[point_idx].local_ccw_angle)
-            > SeamPlacer::sharp_angle_snapping_threshold) {
+        if (std::abs(result.points[point_idx].local_ccw_angle) > sharp_angle_threshold) {
           large_angle_points_indices.push_back(point_idx);
         }
       }
@@ -1637,9 +1644,10 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
   using namespace SeamPlacerImpl;
   PrintObjectSeamData &seam_data = m_seam_per_object.emplace(po, PrintObjectSeamData { }).first->second;
   seam_data.layers.resize(po->layer_count());
+  const float sharp_angle_threshold = sharp_angle_threshold_rad(po->config().seam_angle_threshold);
 
   tbb::parallel_for(tbb::blocked_range<size_t>(0, po->layers().size()),
-                    [po, &global_model_info, &seam_data, warnings]
+                    [po, &global_model_info, &seam_data, warnings, sharp_angle_threshold]
                     (tbb::blocked_range<size_t> r) {
                       for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
                         PrintObjectSeamData::LayerSeams &layer_seams = seam_data.layers[layer_idx];
@@ -1653,7 +1661,7 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
                         Polygons polygons = extract_perimeter_polygons(layer, regions, boundary_types, has_precise_seam_modifiers);
                         for (size_t poly_index = 0; poly_index < polygons.size(); ++poly_index) {
                           process_perimeter_polygon(polygons[poly_index], unscaled_z,
-                                                    regions[poly_index], global_model_info, layer_seams,
+                                                    regions[poly_index], global_model_info, sharp_angle_threshold, layer_seams,
                                                     warnings, boundary_types[poly_index]);
                         }
                         auto functor = SeamCandidateCoordinateFunctor { layer_seams.points };
@@ -1883,6 +1891,7 @@ std::vector<std::pair<size_t, size_t>> SeamPlacer::find_seam_string(const PrintO
 void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::SeamComparator &comparator,
                                   const std::function<void()> &throw_if_canceled) {
   using namespace SeamPlacerImpl;
+  const float sharp_angle_threshold = sharp_angle_threshold_rad(po->config().seam_angle_threshold);
 
   // Prepares Debug files for writing.
 #ifdef DEBUG_FILES
@@ -2050,7 +2059,7 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
         const std::vector<SeamCandidate> &points = layers[pair.first].points;
         const SeamCandidate &candidate = points[pair.second];
         float t = std::min(1.0f, std::pow(std::abs(candidate.local_ccw_angle)
-                                              / SeamPlacer::sharp_angle_snapping_threshold, 3.0f));
+                                              / sharp_angle_threshold, 3.0f));
 
         Vec3f current_pos = candidate.position;
         Vec2f fitted_pos = curve.get_fitted_value(current_pos.z());
