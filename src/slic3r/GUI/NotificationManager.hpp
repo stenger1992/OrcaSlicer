@@ -197,6 +197,12 @@ enum class NotificationType
     // Active preset references a capability the installed+loaded plugin does not provide (outdated
     // plugin). Informational; cannot be auto-resolved; persistent, blocks slicing.
     OrcaPluginCapabilityUnavailableError,
+	// Remote API change toasts (RemoteAPIController); own type so coalescing
+	// close/re-push never touches other features' notifications.
+	RemoteAPIChange,
+	// The OrcaSlicer MCP pane was closed by the user: where to get it back, with an Undo link (McpPanel). Its own
+	// type: the change toasts' coalescing and the "no change toasts while the pane is open" rule never touch it.
+	McpPanelClosed,
     NotificationTypeCount
 
 };

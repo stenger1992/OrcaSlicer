@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <memory>
 #include <cstdlib>
 #include <cassert>
 #include <algorithm>
@@ -72,6 +73,8 @@
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "NetworkPluginDialog.hpp"
 #include "DownloadProgressDialog.hpp"
+#include "slic3r/GUI/RemoteAPI/RemoteAPIConfig.hpp"
+#include <wx/clipbrd.h>
 
 #ifdef __WINDOWS__
 #ifdef _MSW_DARK_MODE
@@ -1586,6 +1589,7 @@ void PreferencesDialog::create()
 
 PreferencesDialog::~PreferencesDialog()
 {
+    m_remote_api_status_timer.Stop();
 }
 
 void PreferencesDialog::select_tab(PreferencesTab tab, const std::string& option)
@@ -2396,6 +2400,11 @@ void PreferencesDialog::create_items()
     g_sizer->AddSpacer(FromDIP(10));
     sizer_page->Add(g_sizer, 0, wxEXPAND);
 
+    //////////////////////////
+    //// REMOTE API TAB
+    /////////////////////////////////////
+    create_remote_api_page(sizer_page, v_gap);
+
     /////////////////////////////////////
     //////////////////////////
 
@@ -2558,6 +2567,235 @@ wxBoxSizer* PreferencesDialog::create_debug_page()
     bSizer->Add(debug_button, 0, wxALIGN_CENTER_HORIZONTAL | wxTOP, FromDIP(15));
 
     return bSizer;
+}
+
+void PreferencesDialog::create_remote_api_page(wxBoxSizer* sizer_page, int v_gap)
+{
+    m_tab_index[PreferencesTab::RemoteAPI] = m_pref_tabs->AppendItem(_L("Remote API"));
+    f_sizers.push_back(new wxFlexGridSizer(1, 1, v_gap, 0));
+    auto g_sizer = f_sizers.back();
+    g_sizer->AddGrowableCol(0, 1);
+
+    g_sizer->Add(create_item_title(_L("Remote Control API")), 1, wxEXPAND);
+
+    // Enable toggle. Actually starting/stopping the server happens when the
+    // dialog closes (GUI_App::open_preferences calls stop_remote_api()/start_remote_api()
+    // right after ShowModal() returns), so all these checkboxes/inputs just persist
+    // AppConfig here, same as every other preference on this page.
+    auto item_enable = create_item_checkbox(
+        _L("Enable Remote API"),
+        _L("Allow external tools (e.g. AI agents via MCP) to read and change "
+           "slicer settings and trigger slicing on this machine."),
+        "remote_api_enabled");
+    g_sizer->Add(item_enable);
+
+    // Status line (M5): whether the server listens now, and what closing Preferences will do. The server starts or
+    // stops when the dialog closes (see above), so the line says so instead of leaving the tick to look ignored.
+    wxBoxSizer *status_sizer = new wxBoxSizer(wxHORIZONTAL);
+    status_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
+    auto status_text = new wxStaticText(m_parent, wxID_ANY, wxEmptyString);
+    status_text->SetFont(::Label::Body_13);
+    status_sizer->Add(status_text, 1, wxALIGN_CENTER_VERTICAL);
+    status_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
+    g_sizer->Add(status_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(4));
+    const bool enabled_at_open = app_config->get_bool("remote_api_enabled");
+    // The colour is set only when it changes, through the dark-mode mapping: UpdateDlgDarkUI maps the page's label
+    // colours once at create(), and a per-tick SetForegroundColour would undo that (dark text on the dark page).
+    auto warn_shown = std::make_shared<int>(-1);
+    auto       update_status   = [this, status_text, enabled_at_open, warn_shown]() {
+        const bool                           enabled = app_config->get_bool("remote_api_enabled");
+        const bool                           lan     = app_config->get_bool("remote_api_bind_lan");
+        const Slic3r::GUI::RemoteAPI::ServerStatus st = Slic3r::GUI::RemoteAPI::server_status();
+        int port = 13130;
+        try { port = std::stoi(app_config->get("remote_api_port")); } catch (...) {}
+        wxString text;
+        bool     warn = false;
+        if (st.listening) {
+            const wxString where = st.bind_lan ? _L("on your local network") : _L("on this computer");
+            text = wxString::Format(_L("On: listening %s, port %d."), where, st.port);
+            if (!enabled)
+                text += " " + _L("Turns off when you close Preferences.");
+            else if (st.port != port || st.bind_lan != lan)
+                text += " " + _L("Your changes apply when you close Preferences.");
+        } else if (!enabled) {
+            text = _L("Off.");
+        } else if (enabled_at_open && st.start_failed) {
+            text = wxString::Format(_L("Couldn't start: port %d may be in use by another program. Pick another port, "
+                                       "then close Preferences to try again."), st.port);
+            warn = true;
+        } else {
+            text = _L("Starts when you close Preferences.");
+        }
+        if (status_text->GetLabel() != text) {
+            status_text->SetLabel(text);
+            status_text->Wrap(FromDIP(520));
+            m_parent->Layout();
+        }
+        if (*warn_shown != int(warn)) {
+            *warn_shown = int(warn);
+            const wxColour c = warn ? wxColour("#D01B1B") : DESIGN_GRAY900_COLOR;
+            status_text->SetForegroundColour(wxGetApp().dark_mode() ? StateColor::darkModeColorFor(c) : c);
+            status_text->Refresh();
+        }
+    };
+    update_status();
+    // One handler for every tick: the status line, then whatever else the page adds (the Copy button's reset below).
+    // Not a second Bind: wx calls dynamic handlers newest first and stops at one that does not Skip().
+    auto tick_more = std::make_shared<std::function<void()>>();
+    m_remote_api_status_timer.Bind(wxEVT_TIMER, [update_status, tick_more](wxTimerEvent &) {
+        update_status();
+        if (*tick_more) (*tick_more)();
+    });
+    m_remote_api_status_timer.Start(500);
+
+    auto item_lan = create_item_checkbox(
+        _L("Allow LAN access"),
+        _L("Off: only this computer (127.0.0.1). On: other devices on your "
+           "local network can control this slicer with the token."),
+        "remote_api_bind_lan");
+    g_sizer->Add(item_lan);
+
+    auto item_notify = create_item_checkbox(
+        _L("Notify on API changes"),
+        _L("Show a notification in OrcaSlicer when an external tool changes settings, "
+           "loads or edits objects, or switches presets. Slicing and arrange/orient use "
+           "OrcaSlicer's own feedback. While the MCP panel is open it lists these changes "
+           "instead, and only refusals show here."),
+        "remote_api_notify");
+    g_sizer->Add(item_notify);
+
+    // Read by RemoteAPIController (is_sensitive_config_key) on every write. Absent = off.
+    auto item_sensitive = create_item_checkbox(
+        _L("Allow script, G-code and connection edits"),
+        _L("Off (recommended): the API cannot change post-processing scripts, custom G-code, "
+           "the printer connection and its credentials, the printer model or the output "
+           "filename format. These can run commands on this computer or the printer, and an "
+           "AI agent can be steered by text it reads, so change them here in OrcaSlicer "
+           "instead. Writing back a value that is already set is always allowed."),
+        "remote_api_allow_sensitive");
+    g_sizer->Add(item_sensitive);
+
+    // Read by RemoteAPIController (project_file_changes_allowed) on every project file call. Absent = off.
+    auto item_file_changes = create_item_checkbox(
+        _L("Allow deleting and replacing project files"),
+        _L("Off (recommended): the API can save, open and rename project files, but cannot delete a .3mf "
+           "file or save or move a project over one that already exists. A deleted file does not go to "
+           "the trash."),
+        "remote_api_allow_file_changes");
+    g_sizer->Add(item_file_changes);
+
+    // Port row (bespoke). The stock create_item_input() unconditionally writes the
+    // field's raw text back to AppConfig on every Enter/focus-loss (see the
+    // handlers in create_item_input) with no empty/range guard, and shows a blank
+    // when the key is absent. For a port that meant: open this page -> blank field
+    // -> close the dialog fires KILL_FOCUS -> "" persisted, clobbering the port.
+    // So load with a sane default and only ever persist a valid 1-65535 value.
+    auto port_display = [this]() -> wxString {
+        try {
+            int p = std::stoi(app_config->get("remote_api_port"));
+            if (p >= 1 && p <= 65535) return wxString::Format("%d", p);
+        } catch (...) {}
+        return wxT("13130");
+    };
+
+    wxBoxSizer *port_sizer = new wxBoxSizer(wxHORIZONTAL);
+    auto port_title = new wxStaticText(m_parent, wxID_ANY, _L("Port"), wxDefaultPosition, DESIGN_TITLE_SIZE, wxST_NO_AUTORESIZE);
+    port_title->SetForegroundColour(DESIGN_GRAY900_COLOR);
+    port_title->SetFont(::Label::Body_14);
+    port_title->SetToolTip(_L("TCP port for the Remote API (default 13130)"));
+    port_title->Wrap(DESIGN_TITLE_SIZE.x);
+
+    auto port_input = new ::TextInput(m_parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, DESIGN_INPUT_SIZE, wxTE_PROCESS_ENTER);
+    StateColor port_bg(std::pair<wxColour, int>(wxColour("#F0F0F1"), StateColor::Disabled), std::pair<wxColour, int>(*wxWHITE, StateColor::Enabled));
+    port_input->SetBackgroundColor(port_bg);
+    port_input->SetToolTip(_L("TCP port for the Remote API (default 13130)"));
+    port_input->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_DIGITS));
+    port_input->GetTextCtrl()->SetValue(port_display());
+
+    auto commit_port = [this, port_input, port_display]() {
+        long p = 0;
+        if (port_input->GetTextCtrl()->GetValue().ToLong(&p) && p >= 1 && p <= 65535)
+            app_config->set("remote_api_port", std::to_string((int) p));
+        else
+            port_input->GetTextCtrl()->SetValue(port_display()); // revert; never clobber with blank/garbage
+    };
+    port_input->GetTextCtrl()->Bind(wxEVT_TEXT_ENTER, [commit_port](wxCommandEvent &e) { commit_port(); e.Skip(); });
+    port_input->GetTextCtrl()->Bind(wxEVT_KILL_FOCUS, [commit_port](wxFocusEvent  &e) { commit_port(); e.Skip(); });
+
+    port_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
+    port_sizer->Add(port_title, 0, wxALIGN_CENTER_VERTICAL);
+    port_sizer->Add(port_input, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(5));
+    g_sizer->Add(port_sizer);
+
+    // Token row: read-only display + regenerate. Bespoke (not one of the stock
+    // create_item_* factories) because it needs three widgets sharing one row and
+    // a button action that also restarts the running server.
+    wxBoxSizer *token_sizer = new wxBoxSizer(wxHORIZONTAL);
+    token_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
+
+    auto token_label = new wxStaticText(m_parent, wxID_ANY, _L("API token"), wxDefaultPosition, DESIGN_TITLE_SIZE, wxST_NO_AUTORESIZE);
+    token_label->SetForegroundColour(DESIGN_GRAY900_COLOR);
+    token_label->SetFont(::Label::Body_14);
+    token_label->Wrap(DESIGN_TITLE_SIZE.x);
+
+    auto token_value = new wxTextCtrl(m_parent, wxID_ANY, wxString(app_config->get("remote_api_token")),
+                                      wxDefaultPosition, wxSize(FromDIP(120), -1), wxTE_READONLY);
+
+    auto token_btn = new Button(m_parent, _L("Regenerate"));
+    token_btn->SetStyle(ButtonStyle::Regular, ButtonType::Parameter);
+    token_btn->Bind(wxEVT_BUTTON, [this, token_value](wxCommandEvent &) {
+        auto tok = Slic3r::GUI::RemoteAPI::Config::generate_token();
+        app_config->set("remote_api_token", tok);
+        app_config->save();
+        token_value->SetValue(wxString(tok));
+        // Restart so the running server picks up the new token immediately.
+        wxGetApp().stop_remote_api();
+        wxGetApp().start_remote_api();
+    });
+
+    // Copy (M5): the field is narrow and truncates the token, so a click copies all of it.
+    auto copy_btn = new Button(m_parent, _L("Copy"));
+    copy_btn->SetStyle(ButtonStyle::Regular, ButtonType::Parameter);
+    copy_btn->SetToolTip(_L("Copy the whole token, to paste into your AI app's OrcaSlicer MCP settings"));
+    // "Copied" on the button for a moment (a status tick puts "Copy" back about 1.5 s later).
+    auto copied_ticks = std::make_shared<int>(0);
+    // The label's width changes ("Copied" is wider): the button line is laid out again each time, so
+    // Regenerate moves over instead of overlapping.
+    copy_btn->Bind(wxEVT_BUTTON, [this, token_value, copy_btn, copied_ticks](wxCommandEvent &) {
+        if (wxTheClipboard->Open()) {
+            wxTheClipboard->SetData(new wxTextDataObject(token_value->GetValue()));
+            wxTheClipboard->Close();
+            copy_btn->SetLabel(_L("Copied"));
+            *copied_ticks = 3;
+            m_parent->Layout();
+        }
+    });
+    *tick_more = [this, copy_btn, copied_ticks]() {
+        if (*copied_ticks > 0 && --*copied_ticks == 0) {
+            copy_btn->SetLabel(_L("Copy"));
+            m_parent->Layout();
+        }
+    };
+
+    token_sizer->Add(token_label, 0, wxALIGN_CENTER_VERTICAL);
+    // Proportion 1: stretch to the row (a fixed 320 DIP overflowed and forced an hscroll).
+    token_sizer->Add(token_value, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(5));
+    token_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
+    g_sizer->Add(token_sizer, 0, wxEXPAND);
+
+    // Copy and Regenerate get a line of their own under the field: label + field + both buttons
+    // are wider than the dialog, which clipped Regenerate at the right edge (seen on the mcp.16
+    // release candidate). The spacer lines the buttons up with the field's left edge.
+    wxBoxSizer *token_btn_sizer = new wxBoxSizer(wxHORIZONTAL);
+    token_btn_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN) + token_label->GetMinSize().x + FromDIP(5));
+    token_btn_sizer->Add(copy_btn,  0, wxALIGN_CENTER_VERTICAL);
+    token_btn_sizer->Add(token_btn, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(5));
+    token_btn_sizer->AddSpacer(FromDIP(DESIGN_LEFT_MARGIN));
+    g_sizer->AddSpacer(FromDIP(4));
+    g_sizer->Add(token_btn_sizer, 0, wxEXPAND);
+
+    g_sizer->AddSpacer(FromDIP(10));
+    sizer_page->Add(g_sizer, 0, wxEXPAND);
 }
 
 void PreferencesDialog::UpdateSidebarLayout()

@@ -51,6 +51,10 @@
 #include "slic3r/GUI/ParamsPanel.hpp"
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
 #include "slic3r/GUI/Widgets/SideButton.hpp"
+#include "RemoteAPI/RemoteAPIController.hpp" // F8: backup/API mutual exclusion
+#include "RemoteAPI/McpPanel.hpp"            // View > OrcaSlicer MCP panel
+#include "RemoteAPI/McpRecorder.hpp"         // flush the panel history on close
+
 #include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/textentry.h>
@@ -257,7 +261,7 @@ private:
     void OnPaint(wxPaintEvent&)
     {
         wxPaintDC dc(this);
-        // Transparent — draw nothing
+        // Transparent - draw nothing
     }
 
     GdkWindowEdge get_gdk_edge(const wxPoint& pos) const
@@ -719,6 +723,9 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
             return;
         }
 
+        // A history save still pending from the last API request is written now.
+        RemoteAPI::McpRecorder::get().flush();
+
     #if 0 // BBS
         //if (m_plater != nullptr) {
         //    int saved_project = m_plater->save_project_if_dirty(_L("Closing Application. Current project is modified."));
@@ -789,9 +796,27 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
                 wxPostEvent(this, wxCommandEvent(EVT_BACKUP_POST));
             }
             else if (action == 1) {
+                // Remote API (F8): never export while an API mutation is on the
+                // stack (this callback can run from a nested event pump inside
+                // it), nor inside another bracketed export (an MCP panel
+                // checkpoint) - skip and re-arm for the next cycle instead.
+                if (Slic3r::GUI::RemoteAPI::Controller::api_ui_task_active() ||
+                    Slic3r::GUI::RemoteAPI::Controller::backup_in_progress()) {
+                    Slic3r::backup_soon();
+                    return;
+                }
                 if (!m_plater->up_to_date(false, true)) {
-                    m_plater->export_3mf(m_plater->model().get_backup_path() + "/.3mf", SaveStrategy::Backup);
-                    m_plater->up_to_date(true, true);
+                    // Bracket the export so API mutations arriving mid-export
+                    // (via its event pumping) are parked, not interleaved (F8).
+                    Slic3r::GUI::RemoteAPI::Controller::set_backup_in_progress(true);
+                    try {
+                        m_plater->export_3mf(m_plater->model().get_backup_path() + "/.3mf", SaveStrategy::Backup);
+                        m_plater->up_to_date(true, true);
+                    } catch (...) {
+                        Slic3r::GUI::RemoteAPI::Controller::set_backup_in_progress(false);
+                        throw;
+                    }
+                    Slic3r::GUI::RemoteAPI::Controller::set_backup_in_progress(false);
                 }
             }
          });
@@ -1347,7 +1372,7 @@ void MainFrame::shutdown()
         design->shutdown();
 #endif
 #ifdef __WXGTK__
-    // Edge panels are child windows — wxWidgets destroys them automatically.
+    // Edge panels are child windows - wxWidgets destroys them automatically.
     m_edge_bottom = nullptr;
     m_edge_left   = nullptr;
     m_edge_right  = nullptr;
@@ -3526,6 +3551,15 @@ void MainFrame::init_menubar_as_editor()
                 return is_prepare_or_preview_tab() && m_plater->is_sidebar_enabled();
             },
             this);
+
+        // Brings back the OrcaSlicer MCP dock pane after the user closed it (it then opens at start again). Ticked
+        // while the pane is open, like the other panes and overlays in this menu; a click on the ticked item shows
+        // the pane again (closing it is the pane's own button).
+        append_menu_check_item(
+            viewMenu, wxID_ANY, _L("OrcaSlicer MCP panel"), _L("Show the OrcaSlicer MCP panel"),
+            [](wxCommandEvent&) { RemoteAPI::McpPanel::show(); }, this,
+            [this]() { return is_prepare_or_preview_tab(); },
+            []() { return RemoteAPI::McpPanel::is_open(); }, this);
 
         viewMenu->AppendSeparator();
         wxMenuItem* mouse3d_settings = append_menu_check_item(viewMenu, wxID_ANY, shortcut_label(_L("Show 3Dconnexion Settings"), Shortcut::Mouse3DSettings, true),
