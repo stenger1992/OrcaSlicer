@@ -2977,7 +2977,14 @@ Response Controller::handle_get_preset_config(const std::string &body)
     nlohmann::json r = run_on_ui([type_s, name]() -> nlohmann::json {
         PresetCollection *presets = api_preset_collection(type_s);
         if (presets == nullptr) return {{"error", "unknown_type"}};
-        const Preset *p = presets->find_preset(name, false);
+        // Fork (zs) fix 2026-11-28: ask for the REAL preset (third argument true).
+        // WHAT: find_preset(name, false) returns the EDITED copy when `name` is the selected preset, so
+        //       this "saved preset" read returned the unsaved edits of the Process tab.
+        // WHY IT MATTERS: the connector's "set a key to null" revert reads the saved value here and
+        //       writes it back. With the edited copy it wrote the edit back, answered "reverted", and
+        //       the setting stayed changed (found with wall_loops 5 against a saved 6).
+        // The non-const overload is used on purpose: the const one has no `real` argument.
+        const Preset *p = presets->find_preset(name, false, true);
         if (p == nullptr) return {{"error", "unknown_preset"}};
         nlohmann::json cfg = nlohmann::json::object();
         for (const std::string &k : p->config.keys()) {
