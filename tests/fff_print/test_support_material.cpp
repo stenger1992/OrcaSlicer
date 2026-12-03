@@ -567,47 +567,117 @@ TEST_CASE("Bottom-only support interface keeps the dense interface density", "[S
     REQUIRE(sp.bottom_interface_density > sp.support_density);
 }
 
-TEST_CASE("Minimal support interface promotes a tiny support piece on the part only on a layer that prints interface anyway", "[SupportMaterial]")
+namespace {
+
+// One print object with hand-built support layers. reassign_on_object_support() reads only the support fills of a
+// layer and the boxes of the support fills of the layers below and above. A piece that overlaps no support below
+// stands on the part and gets the interface role (and so the interface filament) of the contact.
+struct HandBuiltSupport
 {
-    // The support layers are built by hand: reassign_on_object_support() reads only the support fills of a layer
-    // and the boxes of the support fills of the layer below. A piece that overlaps no support below stands on the
-    // part, and gets the interface role (and so the interface filament) of the contact.
-    Slic3r::Print print;
-    Slic3r::Model model;
-    Slic3r::Test::init_print({ TestMesh::overhang }, print, model, { { "minimal_support_interface", 1 } });
-    PrintObject *object = print.get_object(0);
-    // A piece shorter than two support line widths is "tiny".
-    const double width = support_material_interface_flow(object).width();
-    CAPTURE(width);
-
-    const auto add_path = [](SupportLayer *layer, double x0, double y0, double x1, double y1, ExtrusionRole role) {
-        auto *path     = new ExtrusionPath(role, 0.02, 0.4f, 0.2f);
-        path->polyline = Polyline3(Polyline(Point::new_scale(x0, y0), Point::new_scale(x1, y1)));
-        layer->support_fills.entities.push_back(path);
-        return path;
-    };
-    // A support tower at x 0..10 runs through every layer: always supported from layer 1 up.
+    Slic3r::Print  print;
+    Slic3r::Model  model;
+    PrintObject   *object = nullptr;
+    double         cut    = 0.; // the cut-off: two interface line widths, at most 1 mm
     std::vector<SupportLayer *> layers;
-    for (int i = 0; i < 4; ++ i) {
-        layers.push_back(object->add_support_layer(i, i, 0.2, 0.2 * (i + 1)));
-        add_path(layers.back(), 0., 5., 10., 5., erSupportMaterial);
-    }
-    // Layer 1: only a tiny piece stands on the part. Promoting it would cost a filament swap pair for nothing.
-    ExtrusionPath *alone = add_path(layers[1], 50., 50., 50. + 0.5 * width, 50., erSupportMaterial);
-    // Layer 2: a long piece stands on the part, so the layer prints interface. A tiny piece next to it is free.
-    ExtrusionPath *long_piece = add_path(layers[2], 30., 30., 40., 30., erSupportMaterial);
-    ExtrusionPath *beside_long = add_path(layers[2], 60., 60., 60. + 0.5 * width, 60., erSupportMaterial);
-    // Layer 3: the layer already holds interface (a top contact on the tower). A tiny piece on the part is free.
-    add_path(layers[3], 0., 6., 10., 6., erSupportMaterialInterface);
-    ExtrusionPath *beside_contact = add_path(layers[3], 70., 70., 70. + 0.5 * width, 70., erSupportMaterial);
 
-    object->reassign_on_object_support(erSupportMaterialInterface);
+    HandBuiltSupport(int support_filament, int interface_filament, size_t num_layers)
+    {
+        DynamicPrintConfig config = multifilament_config(2, { { "minimal_support_interface", 1 },
+                                                              { "support_filament", support_filament },
+                                                              { "support_interface_filament", interface_filament } });
+        Slic3r::Test::init_print({ Slic3r::Test::mesh(TestMesh::overhang) }, print, model, config);
+        object = print.get_object(0);
+        cut    = std::min(2. * support_material_interface_flow(object).width(), 1.);
+        // A support tower at x 0..10 runs through every layer: supported from layer 1 up.
+        for (size_t i = 0; i < num_layers; ++ i) {
+            layers.push_back(object->add_support_layer(int(i), int(i), 0.2, 0.2 * double(i + 1)));
+            add(i, 0., 5., 10., 5.);
+        }
+    }
+    static ExtrusionPath make_path(double x0, double y0, double x1, double y1, ExtrusionRole role)
+    {
+        ExtrusionPath path(role, 0.02, 0.4f, 0.2f);
+        path.polyline = Polyline3(Polyline(Point::new_scale(x0, y0), Point::new_scale(x1, y1)));
+        return path;
+    }
+    ExtrusionPath *add(size_t layer, double x0, double y0, double x1, double y1, ExtrusionRole role = erSupportMaterial)
+    {
+        auto *path = new ExtrusionPath(make_path(x0, y0, x1, y1, role));
+        layers[layer]->support_fills.entities.push_back(path);
+        return path;
+    }
+};
+
+} // namespace
+
+TEST_CASE("Minimal support interface keeps only isolated tiny support pieces on the part as support", "[SupportMaterial]")
+{
+    // Filament 1 for the support, filament 2 for the interface: promoting a piece costs a filament swap pair.
+    HandBuiltSupport s(1, 2, 11);
+    const double cut = s.cut;
+    CAPTURE(cut);
+
+    // Layer 1: one tiny piece alone, nothing above it. It stays support: no swap for a speck.
+    ExtrusionPath *alone = s.add(1, 50., 50., 50. + 0.5 * cut, 50.);
+    // Layer 2: a tiny piece BEFORE a long piece. The long piece brings the interface, so the tiny one is free.
+    ExtrusionPath *before_long = s.add(2, 60., 60., 60. + 0.5 * cut, 60.);
+    ExtrusionPath *long_piece  = s.add(2, 30., 30., 40., 30.);
+    // Layer 3: a tiny piece BEFORE an interface path that is nested in a collection. The interface path lies on the
+    // tower, so it is supported itself: only the role check can tell that the layer prints interface.
+    ExtrusionPath *before_contact = s.add(3, 70., 70., 70. + 0.5 * cut, 70.);
+    {
+        auto *nested = new ExtrusionEntityCollection();
+        nested->entities.push_back(new ExtrusionPath(HandBuiltSupport::make_path(0., 5., 10., 5., erSupportMaterialInterface)));
+        s.layers[3]->support_fills.entities.push_back(nested);
+    }
+    // Layers 4 and 5: just under and just over the cut-off, alone.
+    ExtrusionPath *just_under = s.add(4, 80., 80., 80. + 0.95 * cut, 80.);
+    ExtrusionPath *just_over  = s.add(5, 90., 90., 90. + 1.05 * cut, 90.);
+    // Layer 6: three tiny pieces on one ledge, 1.2 cut-offs in total. The total counts, so all get the interface.
+    ExtrusionPath *ledge[3];
+    for (int i = 0; i < 3; ++ i)
+        ledge[i] = s.add(6, 100., 100. + 5. * i, 100. + 0.4 * cut, 100. + 5. * i);
+    // Layers 7 and 8: a branch that starts on a face with a thin tip. The tip has support above it, so it touches
+    // the part and must get the interface. The wider branch above stands on the tip and stays support.
+    ExtrusionPath *tip    = s.add(7, 120., 120., 120. + 0.5 * cut, 120.);
+    ExtrusionPath *branch = s.add(8, 118., 120., 126., 120.);
+    // Layer 9: the interface sits in the SECOND path of a multi-path that lies on the tower (supported). A tiny
+    // piece next to it is free.
+    {
+        auto *multi_path = new ExtrusionMultiPath();
+        multi_path->paths.push_back(HandBuiltSupport::make_path(0., 5., 5., 5., erSupportMaterial));
+        multi_path->paths.push_back(HandBuiltSupport::make_path(5., 5., 10., 5., erSupportMaterialInterface));
+        s.layers[9]->support_fills.entities.push_back(multi_path);
+    }
+    ExtrusionPath *beside_multi = s.add(9, 140., 140., 140. + 0.5 * cut, 140.);
+
+    s.object->reassign_on_object_support(erSupportMaterialInterface);
 
     CHECK(alone->role() == erSupportMaterial);
+    CHECK(before_long->role() == erSupportMaterialInterface);
     CHECK(long_piece->role() == erSupportMaterialInterface);
-    CHECK(beside_long->role() == erSupportMaterialInterface);
-    CHECK(beside_contact->role() == erSupportMaterialInterface);
+    CHECK(before_contact->role() == erSupportMaterialInterface);
+    CHECK(just_under->role() == erSupportMaterial);
+    CHECK(just_over->role() == erSupportMaterialInterface);
+    for (ExtrusionPath *piece : ledge)
+        CHECK(piece->role() == erSupportMaterialInterface);
+    CHECK(tip->role() == erSupportMaterialInterface);
+    CHECK(branch->role() == erSupportMaterial);
+    CHECK(beside_multi->role() == erSupportMaterialInterface);
     // The tower stands on itself and keeps the support role.
-    for (size_t i = 1; i < layers.size(); ++ i)
-        CHECK(layers[i]->support_fills.entities.front()->role() == erSupportMaterial);
+    for (size_t i = 1; i < s.layers.size(); ++ i)
+        CHECK(s.layers[i]->support_fills.entities.front()->role() == erSupportMaterial);
+}
+
+TEST_CASE("Minimal support interface promotes every support piece on the part when no filament swap is saved", "[SupportMaterial]")
+{
+    // The interface in the support filament, or in the current filament (0): promoting a piece costs no swap, so
+    // even a speck gets the interface role, as before the tiny-piece rule.
+    const auto [support_filament, interface_filament] = GENERATE(std::make_pair(1, 1), std::make_pair(2, 2), std::make_pair(1, 0));
+    CAPTURE(support_filament, interface_filament);
+    HandBuiltSupport s(support_filament, interface_filament, 3);
+    ExtrusionPath *alone = s.add(1, 50., 50., 50. + 0.5 * s.cut, 50.);
+    s.object->reassign_on_object_support(erSupportMaterialInterface);
+    CHECK(alone->role() == erSupportMaterialInterface);
+    CHECK(s.layers[1]->support_fills.entities.front()->role() == erSupportMaterial);
 }
