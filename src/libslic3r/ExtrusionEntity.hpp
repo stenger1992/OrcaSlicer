@@ -452,7 +452,8 @@ public:
     double length() const override;
     ExtrusionRole role() const override { return this->paths.empty() ? erNone : this->paths.front().role(); }
     void set_extrusion_role_all(ExtrusionRole new_role) override {
-        for (ExtrusionPath path : this->paths) path.set_extrusion_role_all(new_role);
+        // zs/tier1: by reference. A copy of each path would take the new role and be thrown away.
+        for (ExtrusionPath &path : this->paths) path.set_extrusion_role_all(new_role);
     }
     // Produce a list of 2D polygons covered by the extruded paths, offsetted by the extrusion width.
     // Increase the offset by scaled_epsilon to achieve an overlap, so a union will produce no gaps.
@@ -531,7 +532,8 @@ public:
     ExtrusionLoopRole loop_role() const { return m_loop_role; }
     void set_loop_role(ExtrusionLoopRole role) {    m_loop_role = role; }
     void set_extrusion_role_all(ExtrusionRole new_role) override {
-        for (ExtrusionPath path : this->paths) path.set_extrusion_role_all(new_role);
+        // zs/tier1: by reference. A copy of each path would take the new role and be thrown away.
+        for (ExtrusionPath &path : this->paths) path.set_extrusion_role_all(new_role);
     }
     // Produce a list of 2D polygons covered by the extruded paths, offsetted by the extrusion width.
     // Increase the offset by scaled_epsilon to achieve an overlap, so a union will produce no gaps.
