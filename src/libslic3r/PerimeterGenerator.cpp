@@ -2234,8 +2234,16 @@ void PerimeterGenerator::process_no_bridge(Surfaces& all_surfaces, coord_t perim
                                     }
                                 }
 
-                                ExPolygons restored  = offset_ex(unsupported_filtered, perimeter_spacing); // restore it back to its original size
-                                unsupported_filtered = offset_ex(restored, bridge_anchor_offset); // and add anchor
+                                // zs/tier1: the two-step offset of the PR only when the long anchor needs the restored
+                                // size. Without anchor walls the original single offset runs, as before the PR: two
+                                // offsets in a row do not give the same polygon as one offset by the sum at every
+                                // concave corner, so the default output would change.
+                                ExPolygons restored;
+                                if (long_anchor) {
+                                    restored             = offset_ex(unsupported_filtered, perimeter_spacing); // restore it back to its original size
+                                    unsupported_filtered = offset_ex(restored, bridge_anchor_offset); // and add anchor
+                                } else
+                                    unsupported_filtered = offset_ex(unsupported_filtered, perimeter_spacing + bridge_anchor_offset); // restore it back to its original size and add anchor
                                 unsupported_filtered = intersection_ex(last, unsupported_filtered); // clamp to the original surface, to avoid creating new unsupported areas
                                 if (long_anchor && !unsupported_filtered.empty())
                                     // ORCA: Bridge anchor walls, the longer anchor clamped inside the walls along the outline.
