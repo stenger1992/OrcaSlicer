@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <initializer_list>
 #include <memory>
-#include <utility>
 #include <vector>
 
 #include "libslic3r/libslic3r.h"
@@ -219,7 +218,8 @@ TEST_CASE("Gradual infill takes the gyroid line gap from the real wave spacing",
     // 12 % gyroid in a 20 mm cube with 3 top shells. The feature must compare the max bridge length
     // with the gap the gyroid really leaves between its waves, not with a gap about 3 times smaller.
     const double density = 0.12;
-    const auto   densities = [](double max_length) {
+    struct Result { double spacing; std::vector<std::vector<float>> overrides; std::vector<double> sparse; };
+    const auto   slice = [](double max_length) {
         Slic3r::Print print; Slic3r::Model model;
         process_cube(print, model, {
             { "sparse_infill_density",     12 },
@@ -231,14 +231,18 @@ TEST_CASE("Gradual infill takes the gyroid line gap from the real wave spacing",
         // The line spacing of the sparse infill, as gradual_infill() computes it.
         const PrintObject *object  = print.objects().front();
         const double       spacing = object->layers()[object->layers().size() / 2]->regions().front()->flow(frInfill).spacing();
+        return Result{ spacing, collect_overrides(print), sparse_infill_length(print) };
+    };
+    const auto all_densities = [](const Result &result) {
         std::vector<float> out;
-        for (const auto &layer : collect_overrides(print))
+        for (const auto &layer : result.overrides)
             out.insert(out.end(), layer.begin(), layer.end());
-        return std::make_pair(spacing, out);
+        return out;
     };
 
     // The real gap: measured on the waves the gyroid filler lays down at this spacing and density.
-    const double spacing      = densities(0.).first;
+    const Result baseline     = slice(0.);
+    const double spacing      = baseline.spacing;
     const double wave_spacing = measured_gyroid_wave_spacing(spacing, density);
     const double gap          = wave_spacing - spacing;
     CAPTURE(spacing, wave_spacing, gap);
@@ -246,11 +250,22 @@ TEST_CASE("Gradual infill takes the gyroid line gap from the real wave spacing",
     CHECK_THAT(wave_spacing, Catch::Matchers::WithinRel(M_PI * spacing / (density * FillGyroid::DensityAdjust), 0.03));
 
     // A max length a quarter below the real gap needs one doubling: 24 % halves the wave spacing.
-    const std::vector<float> one_step = densities(0.75 * gap).second;
-    REQUIRE(! one_step.empty());
-    for (float d : one_step)
+    const Result             one_step  = slice(0.75 * gap);
+    const std::vector<float> densified = all_densities(one_step);
+    REQUIRE(! densified.empty());
+    for (float d : densified)
         CHECK_THAT(double(d), Catch::Matchers::WithinRel(2. * density, 1e-4));
+    // The density reaches the G-code: the densified layers extrude clearly more sparse infill, every other layer the
+    // same as without the feature.
+    REQUIRE(one_step.sparse.size() == baseline.sparse.size());
+    for (size_t i = 0; i < baseline.sparse.size(); ++ i) {
+        CAPTURE(i);
+        if (one_step.overrides[i].empty())
+            CHECK_THAT(one_step.sparse[i], Catch::Matchers::WithinRel(baseline.sparse[i], 1e-9));
+        else
+            CHECK(one_step.sparse[i] > 1.5 * baseline.sparse[i]);
+    }
 
     // A max length a tenth above the real gap needs none.
-    CHECK(densities(1.1 * gap).second.empty());
+    CHECK(all_densities(slice(1.1 * gap)).empty());
 }
