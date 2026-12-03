@@ -81,6 +81,13 @@ public:
     // collection of polylines representing the unsupported bridge edges
     Polylines          			unsupported_bridge_edges;
 
+    // zs/tier1: the area of the extra bridge layer ("Extra bridge layers") of this region, as found by
+    // detect_surfaces_type() before it re-types that layer to stBottomBridge. Afterwards the extra layer
+    // looks like any first bridge layer, but its layer below is a bridge that spans the void too.
+    // make_fills() reads it to keep the stock thick flow of the extra layer over the void when
+    // "Bridge anchor walls" prints the anchors at the layer height. Empty without extra bridge layers.
+    ExPolygons                  extra_bridge_layer_expolygons;
+
     // ordered collection of extrusion paths/loops to build all perimeters
     // (this collection contains only ExtrusionEntityCollection objects)
     ExtrusionEntityCollection   perimeters;

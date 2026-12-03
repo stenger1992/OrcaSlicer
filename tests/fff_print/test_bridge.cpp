@@ -276,3 +276,87 @@ TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer h
     // Every line is split at the edges of the pillars, also the lines that run towards -x.
     CHECK(thick_on_pillars == 0);
 }
+
+TEST_CASE("Bridge anchor walls keep the void flow of an extra bridge layer", "[Bridge]")
+{
+    // The pillars and the deck of the tests above, with thick bridges and a second ("extra") bridge layer. The
+    // extra layer (print_z 5.4) lies on the first bridge layer, which spans the gap. There only the anchors over
+    // the pillars rest on solid material, so only they get the layer height. Over the gap the extra layer keeps
+    // the flow it has without anchor walls.
+    DynamicPrintConfig config = multifilament_config(1, {
+        { "layer_height",               0.2 },
+        { "initial_layer_print_height", 0.2 },
+        { "wall_loops",                 3 },
+        { "sparse_infill_density",      "15%" },
+        { "top_shell_layers",           3 },
+        { "top_shell_thickness",        0 },
+        { "thick_bridges",              true },
+        { "enable_extra_bridge_layer",  "apply_to_all" },
+        { "enable_support",             false },
+    });
+
+    struct Heights { std::vector<float> all, over_gap, over_pillars; size_t thick_on_pillars = 0; };
+    const auto bridge_heights = [&config](int anchor_walls, double print_z) {
+        config.set_deserialize_strict("bridge_anchor_walls", std::to_string(anchor_walls));
+        TriangleMesh mesh = make_cube(10., 20., 6.);
+        TriangleMesh far_pillar = make_cube(10., 20., 6.);
+        far_pillar.translate(20.f, 0.f, 0.f);
+        mesh.merge(far_pillar);
+        TriangleMesh deck = make_cube(30., 20., 4.);
+        deck.translate(0.f, 0.f, 5.f);
+        mesh.merge(deck);
+        Print print;
+        Model model;
+        init_print({ mesh }, print, model, config);
+        print.process();
+        const Layer *first = nullptr;
+        const Layer *layer = nullptr;
+        for (const Layer *l : print.objects().front()->layers()) {
+            if (std::abs(l->print_z - 5.2) < EPSILON)
+                first = l;
+            if (std::abs(l->print_z - print_z) < EPSILON)
+                layer = l;
+        }
+        REQUIRE(first != nullptr);
+        REQUIRE(layer != nullptr);
+        // The gap is the part of the first bridge layer that the pillars do not carry.
+        const ExPolygons gap       = diff_ex(first->lslices, first->lower_layer->lslices);
+        const ExPolygons inner_gap = offset_ex(gap, -scaled<float>(0.5));
+        const ExPolygons outer_gap = offset_ex(gap, scaled<float>(0.5));
+        Heights out;
+        for (const LayerRegion *region : layer->regions())
+            for_each_extrusion_path(region->fills, [&](const ExtrusionPath &path) {
+                if (path.role() != erBridgeInfill)
+                    return;
+                const Polyline polyline = path.polyline.to_polyline();
+                out.all.push_back(path.height);
+                if (diff_pl(Polylines{ polyline }, outer_gap).empty())
+                    out.over_gap.push_back(path.height);
+                else if (intersection_pl(Polylines{ polyline }, inner_gap).empty())
+                    out.over_pillars.push_back(path.height);
+                if (path.height > 0.3f && ! diff_pl(Polylines{ polyline }, outer_gap).empty())
+                    ++ out.thick_on_pillars;
+            });
+        return out;
+    };
+
+    // Without anchor walls both bridge layers are thick bridges, the extra layer too (one back-and-forth path).
+    const Heights stock = bridge_heights(0, 5.4);
+    REQUIRE(! stock.all.empty());
+    for (float height : stock.all)
+        CHECK(std::abs(height - 0.4f) < 0.001f);
+
+    for (const double print_z : { 5.2, 5.4 }) {
+        CAPTURE(print_z);
+        const Heights anchored = bridge_heights(6, print_z);
+        REQUIRE(! anchored.over_gap.empty());
+        REQUIRE(! anchored.over_pillars.empty());
+        // Over the gap: the thick flow of the stock bridge layer, on the extra layer as on the first one.
+        for (float height : anchored.over_gap)
+            CHECK(std::abs(height - 0.4f) < 0.001f);
+        // Over the pillars: the layer height.
+        for (float height : anchored.over_pillars)
+            CHECK(std::abs(height - 0.2f) < 0.001f);
+        CHECK(anchored.thick_on_pillars == 0);
+    }
+}

@@ -1604,11 +1604,26 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
             if (params.extrusion_role == erBridgeInfill && this->lower_layer != nullptr &&
                 layerm->region().config().bridge_anchor_walls.value > 0 && f->print_object_config->thick_bridges &&
                 !m_regions[surface_fill.region_id]->fills.entities.empty()) {
-                if (auto *eec = dynamic_cast<ExtrusionEntityCollection *>(m_regions[surface_fill.region_id]->fills.entities.back()))
+                if (auto *eec = dynamic_cast<ExtrusionEntityCollection *>(m_regions[surface_fill.region_id]->fills.entities.back())) {
+                    // The layer below carries the line where it has material.
+                    ExPolygons supported = this->lower_layer->lslices;
+                    // zs/tier1: on an extra bridge layer the layer below is the first bridge layer, which spans the
+                    // void too. There the line rests on a sagging bridge, not on a solid anchor, so the part over the
+                    // void keeps the stock flow of the extra bridge layer. Only where the layer two below has material
+                    // (the legs) does the line get the layer-height flow. Without extra bridge layers the area is
+                    // empty and this changes nothing. The area of every region counts: group_fills() may print a
+                    // surface with the fill of another region.
+                    ExPolygons extra_layer;
+                    for (const LayerRegion *region : m_regions)
+                        append(extra_layer, region->extra_bridge_layer_expolygons);
+                    if (! extra_layer.empty()) {
+                        const Layer *two_below = this->lower_layer->lower_layer;
+                        supported = diff_ex(supported, two_below == nullptr ? extra_layer : diff_ex(extra_layer, two_below->lslices));
+                    }
                     // Only where the whole width of the line is over the layer below.
-                    reduce_thick_bridge_anchor_flow(eec->entities,
-                                                    offset_ex(this->lower_layer->lslices, -0.5f * float(params.flow.scaled_width())),
+                    reduce_thick_bridge_anchor_flow(eec->entities, offset_ex(supported, -0.5f * float(params.flow.scaled_width())),
                                                     float(this->height));
+                }
             }
 		}
     }
