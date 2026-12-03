@@ -5259,9 +5259,13 @@ void PrintObject::discover_extra_elements()
                         Surfaces new_lower_surfaces;
                         ExPolygons crop_mask_lower = lowerm->fill_no_overlap_expolygons;
                         ExPolygons slab = offset_ex((j < top_shell_layers) ? walls_solid : diff_ex(walls_solid, local_mask, ApplySafetyOffset::Yes), base_width / 4 * j);
-                        for (Surface& lower_surface : lowerm->fill_surfaces.surfaces)
-                            surfaces_append(new_lower_surfaces, intersection_ex(slab, crop_mask_lower, ApplySafetyOffset::Yes), stInternalSolid);
-                        
+                        // zs/tier1: append the slab once. The PR looped over lowerm->fill_surfaces and appended the
+                        // same slab once per surface without using the surface. That loop also read the surface
+                        // vector of layer idx_layer - 2 while the task of that layer, which runs in the same
+                        // parity sweep, rebuilds it in merge_surfaces(): a data race. The slab only needs the
+                        // fill area of the lower layer, and this pass never writes fill_no_overlap_expolygons.
+                        surfaces_append(new_lower_surfaces, intersection_ex(slab, crop_mask_lower, ApplySafetyOffset::Yes), stInternalSolid);
+
                         cache_record.push_back(SurfacesCacheRecord(lowerm, new_lower_surfaces));
                     }
                 }
@@ -5293,7 +5297,9 @@ void PrintObject::discover_extra_elements()
         if (s.size()) {
             for (auto r : s) {
                 bool finded = false;
-                for (auto o : optimized_surfaces) {
+                // zs/tier1: by reference. The PR iterated by value, so the slabs that a second top
+                // surface adds to the same lower region went into a copy and were lost.
+                for (auto &o : optimized_surfaces) {
                     if (r.first == o.first) {
                         o.second.append(r.second.surfaces);
                         finded = true;
