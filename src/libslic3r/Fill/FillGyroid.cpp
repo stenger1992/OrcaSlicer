@@ -330,7 +330,8 @@ void FillGyroid::_fill_surface_single(
     BoundingBox bb = expolygon.contour.bounding_box();
     // Density adjusted to have a good %of weight.
     double      density_adjusted = std::max(0., params.density * DensityAdjust / params.multiline);
-    // Distance between the gyroid waves in scaled coordinates.
+    // One pattern unit in scaled coordinates (the scaleFactor of make_gyroid_waves()). The waves
+    // sit M_PI units apart, so the spacing between neighbouring waves is M_PI * distance.
     coord_t     distance = coord_t(scale_(this->spacing) / density_adjusted);
 
     // Anchor the pattern to our grid module; the 10-line shift keeps its established phase.

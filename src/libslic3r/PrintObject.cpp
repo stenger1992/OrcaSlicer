@@ -5359,7 +5359,14 @@ static double infill_line_spacing_factor(InfillPattern pattern)
     // layer of each density step is not fully supported by the one below it; every layer after
     // it is. Accepted: one soft layer per step is a far smaller defect than a sagging top
     // shell, and gyroid is what users pick for exactly the parts this feature targets.
-    case ipGyroid:    return 1. / FillGyroid::DensityAdjust;
+    // zs/tier1: the waves sit M_PI pattern units apart, and one pattern unit is
+    // spacing / (density * DensityAdjust) (make_gyroid_waves() in FillGyroid.cpp). So the
+    // nominal wave spacing carries the factor M_PI. Without it the line gap came out about 3x
+    // too small, and gyroid was densified only for a very short max_infill_bridge_length.
+    // The nominal spacing is the mean distance between neighbouring waves. At some z phases two
+    // neighbours pinch together on one side and open a belly on the other, locally about 1.8
+    // to 2 times as wide. That is accepted, as grid ignores the sqrt(2) diagonal of its cells.
+    case ipGyroid:    return M_PI / FillGyroid::DensityAdjust;
     // Stars and quarter cubic shift their pattern phase with the density, so a denser layer
     // does not contain the lines of the sparser one below it and the added lines would rest on
     // nothing. Excluded deliberately.
