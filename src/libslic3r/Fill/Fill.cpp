@@ -1388,7 +1388,10 @@ static void reduce_thick_bridge_anchor_flow(ExtrusionEntitiesPtr &entities, cons
         };
         for (size_t i = 1; i < polyline.points.size(); ++i) {
             const Line          line(polyline.points[i - 1], polyline.points[i]);
-            const BoundingBox   line_bbox(line.a, line.b);
+            // zs/tier1: build the box from both points as a point set. BoundingBox(a, b) takes a as min and b as max
+            // without sorting them, so a line that runs towards -x or -y got an inverted box. The edge test below then
+            // skipped every edge, and every second line of a back-and-forth bridge kept the thick flow over its anchors.
+            const BoundingBox   line_bbox(Points{ line.a, line.b });
             std::vector<double> params{0., 1.};
             for (const Line &edge : edges) {
                 if (std::max(edge.a.x(), edge.b.x()) < line_bbox.min.x() || std::min(edge.a.x(), edge.b.x()) > line_bbox.max.x() ||

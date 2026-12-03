@@ -215,8 +215,10 @@ TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer h
     });
 
     // The heights of all the bridge paths, of those over the gap (grown by about a line width) and of those over the
-    // pillars (outside of the gap shrunk by about a line width).
-    const auto bridge_heights = [&config](int anchor_walls, std::vector<float> &all, std::vector<float> &over_gap, std::vector<float> &over_pillars) {
+    // pillars (outside of the gap shrunk by about a line width). thick_on_pillars counts the paths at the nozzle
+    // height that reach over the pillars anyway.
+    size_t     thick_on_pillars = 0;
+    const auto bridge_heights = [&config, &thick_on_pillars](int anchor_walls, std::vector<float> &all, std::vector<float> &over_gap, std::vector<float> &over_pillars) {
         config.set_deserialize_strict("bridge_anchor_walls", std::to_string(anchor_walls));
         TriangleMesh mesh = make_cube(10., 20., 6.);
         TriangleMesh far_pillar = make_cube(10., 20., 6.);
@@ -247,6 +249,8 @@ TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer h
                     over_gap.push_back(path.height);
                 else if (intersection_pl(Polylines{ polyline }, inner_gap).empty())
                     over_pillars.push_back(path.height);
+                if (path.height > 0.3f && ! diff_pl(Polylines{ polyline }, outer_gap).empty())
+                    ++ thick_on_pillars;
             });
     };
 
@@ -261,6 +265,7 @@ TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer h
     all.clear();
     over_gap.clear();
     over_pillars.clear();
+    thick_on_pillars = 0;
     bridge_heights(6, all, over_gap, over_pillars);
     REQUIRE(! over_gap.empty());
     REQUIRE(! over_pillars.empty());
@@ -268,4 +273,6 @@ TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer h
         CHECK(std::abs(height - 0.4f) < 0.001f);
     for (float height : over_pillars)
         CHECK(std::abs(height - 0.2f) < 0.001f);
+    // Every line is split at the edges of the pillars, also the lines that run towards -x.
+    CHECK(thick_on_pillars == 0);
 }
