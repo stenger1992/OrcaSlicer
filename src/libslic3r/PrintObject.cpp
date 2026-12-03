@@ -5123,6 +5123,17 @@ void PrintObject::discover_extra_elements()
     if (m_layers.size() < 2)
         return;
 
+    // zs/tier1: the whole pass runs only for the regions with "Ensure walls foundation" on.
+    // Upstream PR #17018 always widens the solid layer under a top surface and only gates the
+    // downward slabs on the option. That changes the G-code of every profile with a stepped top.
+    // Here the option off means the pass does nothing, so default output stays as it was.
+    bool any_foundation = false;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
+        if (this->printing_region(region_id).config().ensure_walls_foundation)
+            any_foundation = true;
+    if (! any_foundation)
+        return;
+
     // Create a cache for additional solid surfaces.
     const size_t num_to_process = m_layers.size() - 1;
     typedef std::pair<LayerRegion*, SurfaceCollection> SurfacesCacheRecord;
@@ -5180,6 +5191,11 @@ void PrintObject::discover_extra_elements()
             top_extents.emplace_back(get_extents(top));
 
         for (LayerRegion *layerm : layer->m_regions) {
+            // zs/tier1: a region with the option off keeps its fill surfaces as they are. It must
+            // also skip merge_surfaces() below: that rebuilds the internal solid surfaces as one
+            // union, which drops their per-surface fields even when nothing is added.
+            if (! layerm->m_region->config().ensure_walls_foundation)
+                continue;
             const coord_t base_width = layerm->flow(frPerimeter).scaled_width();
             const coord_t min_area   = base_width * base_width * 25;
             const float min_width    = float(layerm->flow(frSolidInfill).scaled_spacing());
