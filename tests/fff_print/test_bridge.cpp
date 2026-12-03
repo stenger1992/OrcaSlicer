@@ -202,7 +202,10 @@ TEST_CASE("Bridge anchor walls extend the sacrificial bridge of a counterbore ho
 
 TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer height", "[Bridge]")
 {
-    // The pillars and the deck of the test above, bridged with thick bridges.
+    // The pillars and the deck of the test above, bridged with thick bridges. Also turned by 90 degrees: then the gap
+    // runs along Y and every second bridge line runs towards -y.
+    const bool along_y = GENERATE(false, true);
+    CAPTURE(along_y);
     DynamicPrintConfig config = multifilament_config(1, {
         { "layer_height",               0.2 },
         { "initial_layer_print_height", 0.2 },
@@ -218,13 +221,13 @@ TEST_CASE("Bridge anchor walls print the anchor of a thick bridge at the layer h
     // pillars (outside of the gap shrunk by about a line width). thick_on_pillars counts the paths at the nozzle
     // height that reach over the pillars anyway.
     size_t     thick_on_pillars = 0;
-    const auto bridge_heights = [&config, &thick_on_pillars](int anchor_walls, std::vector<float> &all, std::vector<float> &over_gap, std::vector<float> &over_pillars) {
+    const auto bridge_heights = [&config, &thick_on_pillars, along_y](int anchor_walls, std::vector<float> &all, std::vector<float> &over_gap, std::vector<float> &over_pillars) {
         config.set_deserialize_strict("bridge_anchor_walls", std::to_string(anchor_walls));
-        TriangleMesh mesh = make_cube(10., 20., 6.);
-        TriangleMesh far_pillar = make_cube(10., 20., 6.);
-        far_pillar.translate(20.f, 0.f, 0.f);
+        TriangleMesh mesh = along_y ? make_cube(20., 10., 6.) : make_cube(10., 20., 6.);
+        TriangleMesh far_pillar = along_y ? make_cube(20., 10., 6.) : make_cube(10., 20., 6.);
+        far_pillar.translate(along_y ? 0.f : 20.f, along_y ? 20.f : 0.f, 0.f);
         mesh.merge(far_pillar);
-        TriangleMesh deck = make_cube(30., 20., 4.);
+        TriangleMesh deck = along_y ? make_cube(20., 30., 4.) : make_cube(30., 20., 4.);
         deck.translate(0.f, 0.f, 5.f);
         mesh.merge(deck);
         Print print;
@@ -359,4 +362,62 @@ TEST_CASE("Bridge anchor walls keep the void flow of an extra bridge layer", "[B
             CHECK(std::abs(height - 0.2f) < 0.001f);
         CHECK(anchored.thick_on_pillars == 0);
     }
+}
+
+TEST_CASE("Turning extra bridge layers off leaves no extra bridge layer area behind", "[Bridge]")
+{
+    // The pillars and the deck of the tests above, sliced with extra bridge layers and then again in the same Print
+    // with them off. The second slice must not keep the area of the old extra layer, else the anchor pass would treat a
+    // later layer as an extra bridge layer that no longer exists.
+    DynamicPrintConfig config = multifilament_config(1, {
+        { "layer_height",               0.2 },
+        { "initial_layer_print_height", 0.2 },
+        { "wall_loops",                 3 },
+        { "sparse_infill_density",      "15%" },
+        { "top_shell_layers",           3 },
+        { "top_shell_thickness",        0 },
+        { "thick_bridges",              true },
+        { "bridge_anchor_walls",        6 },
+        { "enable_extra_bridge_layer",  "apply_to_all" },
+        { "enable_support",             false },
+    });
+    TriangleMesh mesh = make_cube(10., 20., 6.);
+    TriangleMesh far_pillar = make_cube(10., 20., 6.);
+    far_pillar.translate(20.f, 0.f, 0.f);
+    mesh.merge(far_pillar);
+    TriangleMesh deck = make_cube(30., 20., 4.);
+    deck.translate(0.f, 0.f, 5.f);
+    mesh.merge(deck);
+    Print print;
+    Model model;
+    init_print({ mesh }, print, model, config);
+    print.process();
+    // The extra layer area and the bridge of the extra layer (print_z 5.4), in the print as it stands.
+    const auto extra_area = [&print]() {
+        size_t polygons = 0;
+        for (const Layer *layer : print.objects().front()->layers())
+            for (const LayerRegion *region : layer->regions())
+                polygons += region->extra_bridge_layer_expolygons.size();
+        return polygons;
+    };
+    const auto bridge_paths_at = [&print](double print_z) {
+        size_t paths = 0;
+        for (const Layer *layer : print.objects().front()->layers())
+            if (std::abs(layer->print_z - print_z) < EPSILON)
+                for (const LayerRegion *region : layer->regions())
+                    for_each_extrusion_path(region->fills, [&paths](const ExtrusionPath &path) {
+                        if (path.role() == erBridgeInfill)
+                            ++ paths;
+                    });
+        return paths;
+    };
+    REQUIRE(extra_area() > 0);
+    REQUIRE(bridge_paths_at(5.4) > 0);
+
+    config.set_deserialize_strict("enable_extra_bridge_layer", "disabled");
+    print.apply(model, config);
+    print.process();
+    CHECK(extra_area() == 0);
+    CHECK(bridge_paths_at(5.4) == 0);
+    REQUIRE(bridge_paths_at(5.2) > 0);
 }
