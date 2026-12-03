@@ -5573,19 +5573,47 @@ void PrintObject::reassign_on_object_support(ExtrusionRole new_role) {
     std::vector<BoundingBox> boxesB;
     std::vector<BoundingBox> *boxesBelow = &boxesA;
     std::vector<BoundingBox> *boxesCurr = &boxesB;
+    // zs/tier1: a support piece shorter than about two line widths gains nothing from the interface role,
+    // but in an interface filament it costs a full filament swap pair (Benchy: a 0.24 mm piece, 0.007 mm of
+    // filament, cost about 43 mm of prime tower purge). Such a piece is promoted only when its layer holds
+    // interface material anyway, because the swap then happens regardless and the piece is free.
+    const double min_length = 2. * scale_(support_material_interface_flow(this).width());
+    // Does the entity hold a path of the given role? Support fills are collections of paths, multi-paths and loops.
+    std::function<bool(const ExtrusionEntity *, ExtrusionRole)> has_role = [&has_role](const ExtrusionEntity *ee, ExtrusionRole role) {
+        if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(ee))
+            return std::any_of(collection->entities.begin(), collection->entities.end(),
+                               [&has_role, role](const ExtrusionEntity *child) { return has_role(child, role); });
+        return ee->role() == role;
+    };
     for (size_t layer_idx = 0; layer_idx < m_support_layers.size(); ++ layer_idx) {
         SupportLayer* slayer = m_support_layers[layer_idx];
         // We identify on-object support as that which does not intersect (by bounding box)
         // support or support interface on the previous layer
         // We then convert it using ExtrusionEntity::set_extrusion_role_all
+        // zs/tier1: first find the unsupported pieces and their path length, then promote them, so that the
+        // decision about a small piece knows whether a large piece of the same layer brings the interface.
+        std::vector<std::pair<ExtrusionEntity *, double>> unsupported;
+        bool layer_has_interface = false;
         for (ExtrusionEntity *ee : slayer->support_fills) {
-            BoundingBox eebox = get_extents(ee->as_polylines());
+            const Polylines polylines = ee->as_polylines();
+            BoundingBox eebox = get_extents(polylines);
             boxesCurr->push_back(eebox);
+            layer_has_interface = layer_has_interface || has_role(ee, new_role);
             if (!layer_idx) continue;
             bool unsupp = true;
             for (BoundingBox boxBelow : *boxesBelow) if (eebox.overlap(boxBelow)) unsupp = false;
-            if (unsupp) ee->set_extrusion_role_all(new_role);
+            if (unsupp) {
+                // The path length, not the box area: a straight piece has a box of zero area.
+                double length = 0.;
+                for (const Polyline &polyline : polylines)
+                    length += polyline.length();
+                unsupported.emplace_back(ee, length);
+                layer_has_interface = layer_has_interface || length >= min_length;
+            }
         }
+        for (const auto &[ee, length] : unsupported)
+            if (length >= min_length || layer_has_interface)
+                ee->set_extrusion_role_all(new_role);
         // Prepare and swap the pointers
         boxesBelow->clear();
         std::vector<BoundingBox> *nextBoxesBelow = boxesCurr;

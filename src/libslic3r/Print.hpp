@@ -484,6 +484,10 @@ public:
     SupportLayer*   get_support_layer_at_printz(coordf_t print_z, coordf_t epsilon);
     SupportLayer*   add_support_layer(int id, int interface_id, coordf_t height, coordf_t print_z);
     SupportLayerPtrs::iterator insert_support_layer(SupportLayerPtrs::iterator pos, size_t id, size_t interface_id, coordf_t height, coordf_t print_z, coordf_t slice_z);
+    // Reassign the ExtrusionRole of all support built
+    // up on top of an object
+    // zs/tier1: public so that a unit test can run it on support layers it builds by hand.
+    void reassign_on_object_support(ExtrusionRole new_role);
 
     // Initialize the layer_height_profile from the model_object's layer_height_profile, from model_object's layer height table, or from slicing parameters.
     // Returns true, if the layer_height_profile was changed.
@@ -655,9 +659,6 @@ private:
     void discover_extra_elements();
     void gradual_infill();
     void _generate_support_material();
-    // Reassign the ExtrusionRole of all support built
-    // up on top of an object
-    void reassign_on_object_support(ExtrusionRole new_role);
 
     FillAdaptive::RegionOctrees prepare_adaptive_infill_data(
         const std::vector<std::pair<const Surface*, const Layer*>>& surfaces_w_layer) const;
