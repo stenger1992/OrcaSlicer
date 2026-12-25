@@ -8806,10 +8806,7 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                 // config value; the grouping result rounds it to the nearest of {0.2,0.4,0.6,0.8} for its
                 // internal matching key, so reading that back would rewrite a non-standard nozzle
                 // (e.g. 0.5 -> 0.4). Use this flag to keep the exact config value in that case.
-                auto* extruder_max_nozzle_count_option = dynamic_cast<const ConfigOptionInts*>(config.option("extruder_max_nozzle_count"));
-                const bool has_multi_nozzle_extruder = extruder_max_nozzle_count_option &&
-                    std::any_of(extruder_max_nozzle_count_option->values.begin(), extruder_max_nozzle_count_option->values.end(),
-                                [](int v) { return v > 1; });
+                const bool has_multi_nozzle_extruder = Slic3r::has_multi_nozzle_extruder(config);
 
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << PRINTER_MODEL_ID_ATTR       << "\" " << VALUE_ATTR << "=\"" << plate_data->printer_model_id << "\"/>\n";
                 stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << NOZZLE_DIAMETERS_ATTR       << "\" " << VALUE_ATTR << "=\"" << nozzle_diameters_str << "\"/>\n";
@@ -9251,6 +9248,9 @@ public:
     void set_post_callback(std::function<void(int)> c) {
         boost::lock_guard lock(m_mutex);
         m_post_callback = c;
+        // Tasks queued while there was no callback were never announced.
+        if (m_post_callback && !m_ui_tasks.empty())
+            m_post_callback(0);
     }
 
     void run_ui_tasks() {
@@ -9433,6 +9433,14 @@ private:
     }
 
     ~_BBS_Backup_Manager() {
+#ifdef _WIN32
+        // Runs at DLL unload, after ExitProcess killed the worker, which may have died holding m_mutex.
+        if (!m_mutex.try_lock()) {
+            m_thread.detach();
+            return;
+        }
+        m_mutex.unlock();
+#endif
         push_task({Exit});
         m_thread.join();
     }
@@ -9557,14 +9565,14 @@ public:
                     continue;
             }
             m_tasks.pop_front();
-            auto callback = m_post_callback;
             lock.unlock();
             process_task(t);
             lock.lock();
             if (t.type > None) {
                 m_ui_tasks.push_back(t);
-                if (m_ui_tasks.size() == 1 && callback)
-                    callback(0);
+                // Read it again: the main window may have cleared it while process_task() ran.
+                if (m_ui_tasks.size() == 1 && m_post_callback)
+                    m_post_callback(0);
             }
         }
     }
@@ -9602,6 +9610,7 @@ private:
     size_t m_task_seq = 0;
     // param 0: should call run_ui_tasks
     // param 1: should backup current project
+    // Param 0 is called with m_mutex held, so the callback must only post to the main window, never call back in here.
     std::function<void(int)> m_post_callback;
     long m_interval = 1 * 60;
     boost::system_time m_next_backup;

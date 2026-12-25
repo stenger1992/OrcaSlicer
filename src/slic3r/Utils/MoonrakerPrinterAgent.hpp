@@ -17,7 +17,11 @@
 #include <nlohmann/json.hpp>
 #include <vector>
 
-namespace Slic3r { class ICloudServiceAgent; }
+namespace Slic3r {
+class AppConfig;
+class ICloudServiceAgent;
+class PresetBundle;
+}
 
 namespace Slic3r {
 
@@ -86,6 +90,7 @@ protected:
         std::string base_url;
         std::string model_id;
         std::string model_name;
+        std::string model_code; // firmware model code stored on the printer record, if known ("F012")
         std::string dev_name;
         std::string version;
         std::string klippy_state;
@@ -118,13 +123,20 @@ protected:
         int         nozzle_temp = 0;     // Optional
     };
 
-    // Build ams JSON and call parser
-    void build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays);
+    // Build ams JSON and call parser. An external spool, when given, becomes the printer's external
+    // spool (vt_slot), so the print dialog can map filaments to it; without one the external spool is left as it is.
+    void build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays,
+                           const AmsTrayData* external_spool = nullptr);
     // Name shown for a filament unit, or empty for the AMS Lite name
     virtual std::string ams_unit_name(int /*ams_id*/) const { return {}; }
+    // Whether the printer answers Moonraker's /server/files/directory for the gcodes root.
+    // A printer that accepts uploads without implementing the directory listing cannot
+    // report free space, and must not be published as having no storage at all.
+    virtual bool queries_free_space() const { return true; }
 
     // Methods that derived classes may need to override or access
     virtual bool init_device_info(const std::string& dev_id, const std::string& dev_ip, const std::string& username, const std::string& password, bool use_ssl, const std::string& port);
+    void init_device_model(const std::string& dev_id, const AppConfig* app_config, PresetBundle& preset_bundle);
     // An override must give up its request once `cancelled` returns true, or the destructor waits out its timeout
     virtual bool fetch_device_info(const std::string&           base_url,
                                    const std::string&           api_key,
@@ -199,7 +211,7 @@ private:
     int cancel_print(const std::string& dev_id);
 
     // File upload
-    bool upload_gcode(const std::string& local_path, const std::string& filename,
+    virtual bool upload_gcode(const std::string& local_path, const std::string& filename,
                       const std::string& base_url, const std::string& api_key,
                       OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn);
 

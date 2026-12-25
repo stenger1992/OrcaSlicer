@@ -15,6 +15,7 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
@@ -234,6 +235,36 @@ TEST_CASE("The first layer expansion widens every layer of a tree support raft o
     CHECK_THAT(first_wide - first_narrow, Catch::Matchers::WithinAbs(8., 0.5));
     if (raft_layers > 1)
         CHECK_THAT(second_wide - second_narrow, Catch::Matchers::WithinAbs(8., 0.5));
+}
+
+TEST_CASE("Organic tree support prints every layer under a low overhang", "[TreeSupport][Regression]")
+{
+    // Single interface tips hold the 0.5 mm overhang, a continuous interface holds the 2 mm one.
+    const double overhang = GENERATE(0.5, 2.0);
+    CAPTURE(overhang);
+    const double plate_size = 10. + 2. * overhang;
+    TriangleMesh mesh  = make_cube(10, 10, 1);
+    TriangleMesh plate = make_cube(plate_size, plate_size, 2);
+    plate.translate(float(-overhang), float(-overhang), 0.8f);
+    mesh.merge(plate);
+
+    Slic3r::Print print;
+    slice_with_tree_support(mesh, print, "organic", 30, 0, 0, {
+        { "initial_layer_print_height",           0.2 },
+        { "support_top_z_distance",               0.2 },
+        { "support_remove_small_overhang",        0 },
+        { "support_interface_top_layers",         2 },
+        { "tree_support_branch_diameter_organic", 2.0 },
+        { "tree_support_tip_diameter",            2.0 },
+    });
+
+    // The plate is 0.8 mm above the bed and the gap under it takes one layer of 0.2 mm, so three are left.
+    const auto &layers = print.objects().front()->support_layers();
+    REQUIRE(layers.size() == 3);
+    for (const SupportLayer *layer : layers) {
+        CAPTURE(layer->print_z);
+        CHECK_FALSE(layer->support_fills.empty());
+    }
 }
 
 // drop_nodes() decides the node merges and spawns the next layer's nodes in parallel. Every one of

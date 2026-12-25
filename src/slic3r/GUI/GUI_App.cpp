@@ -125,6 +125,10 @@
 #include <wx/eventfilter.h>
 #include <wx/toplevel.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 // Localization headers: include libslic3r version first so everything in this file
 // uses the slic3r/GUI version (the macros will take precedence over the functions).
 // Also, there is a check that the former is not included from slic3r module.
@@ -139,6 +143,7 @@
 #include <iterator>
 #include <exception>
 #include <cstdlib>
+#include <cwchar>
 #include <mutex>
 #include <regex>
 #include <system_error>
@@ -212,6 +217,8 @@
 #include "../Utils/Process.hpp"
 #include "../Utils/wxInspectorPlugins/Registration.hpp"
 #include "../Utils/Http.hpp"
+#include "../Utils/CrealityHostDiscovery.hpp"
+#include "../Utils/CrealityPrint.hpp"
 #include "../Utils/InstanceID.hpp"
 #include "../Utils/UndoRedo.hpp"
 #include "slic3r/Config/Snapshot.hpp"
@@ -1213,9 +1220,11 @@ void GUI_App::post_init()
     std::string log_addr = data_dir();
     if (!log_addr.empty()) {
         auto log_folder = boost::filesystem::path(log_addr) / "log";
-        if (boost::filesystem::exists(log_folder)) {
+        boost::system::error_code log_folder_ec;
+        if (boost::filesystem::is_directory(log_folder, log_folder_ec)) {
            std::vector<std::pair<time_t, std::string>> files_vec;
-           for (auto& it : boost::filesystem::directory_iterator(log_folder)) {
+           // An empty range when the folder cannot be listed.
+           for (auto& it : boost::filesystem::directory_iterator(log_folder, log_folder_ec)) {
                auto temp_path = it.path();
                try {
                    if (it.status().type() == boost::filesystem::regular_file) {
@@ -2780,8 +2789,11 @@ void GUI_App::init_app_config()
         const boost::filesystem::path data_dir_path(default_data_dir());
         migrate_flatpak_legacy_datadir(data_dir_path);
         set_data_dir(data_dir_path.string());
-        if (!boost::filesystem::exists(data_dir_path))
-            boost::filesystem::create_directory(data_dir_path);
+        boost::system::error_code data_dir_ec;
+        boost::filesystem::create_directories(data_dir_path, data_dir_ec);
+        if (data_dir_ec)
+            throw Slic3r::RuntimeError(GUI::format(_u8L("Unable to create the data directory %1%: %2%"),
+                                                   data_dir_path.string(), data_dir_ec.message()));
 #else
         // Orca: check if data_dir folder exists in application folder use it if it exists
         // Note:wxStandardPaths::Get().GetExecutablePath() return following paths
@@ -2803,9 +2815,11 @@ void GUI_App::init_app_config()
             //BBS create folder if not exists
             boost::filesystem::path data_dir_path(data_dir);
             set_data_dir(data_dir);
-            if (!boost::filesystem::exists(data_dir_path)){
-                boost::filesystem::create_directory(data_dir_path);
-            }
+            boost::system::error_code data_dir_ec;
+            boost::filesystem::create_directories(data_dir_path, data_dir_ec);
+            if (data_dir_ec)
+                throw Slic3r::RuntimeError(GUI::format(_u8L("Unable to create the data directory %1%: %2%"),
+                                                       data_dir_path.string(), data_dir_ec.message()));
         }
 #endif
 
@@ -2954,6 +2968,9 @@ int GUI_App::OnExit()
 {
     stop_http_server();
     stop_sync_user_preset();
+    // Also stopped when the main window closes. Its threads read the app config, which ~GUI_App deletes before the updater.
+    if (preset_updater != nullptr)
+        preset_updater->stop();
     if (m_startup_cloud_plugin_fetch_thread.joinable())
         m_startup_cloud_plugin_fetch_thread.join();
 
@@ -4236,6 +4253,8 @@ bool GUI_App::on_init_network(bool try_backup)
         std::string country_code = app_config->get_country_code();
         m_agent->set_country_code(country_code);
         m_agent->start();
+        // Seed the flag for a restored session, so post_init() can queue its login event.
+        app_config->set_cloud_logged_in(m_agent->is_user_login(ORCA_CLOUD_PROVIDER));
         // Orca: disable Bambu telemetry up-front (before any login) so it never starts.
         check_track_enable();
     }
@@ -4510,35 +4529,34 @@ void GUI_App::select_machine(const std::string& agent_id)
     // Generate dev_id from host and port
     std::string dev_id = MachineObject::dev_id_from_address(print_host, port);
 
-    // Check if already exists by dev_id
-    MachineObject* existing = m_device_manager->get_local_machine(dev_id);
-
-    // If not found by dev_id, search by full_addr
-    if (!existing) {
-        auto local_machines = m_device_manager->get_local_machinelist();
-        for (auto& [id, machine] : local_machines) {
-            if (machine && machine->get_dev_ip() == dev_id) {
-                existing = machine;
-                break;
-            }
-        }
-    }
+    // The entry saved for this print host, which may update dev_id to the entry's own
+    MachineObject* existing = m_device_manager->find_local_machine_for_host(agent_id, dev_id);
 
     // Orca: the print dialog blocks a printer whose type differs from the preset's model id, so the
     // type must be that id, not the model name. A model no vendor profile lists has no id; the
     // dialog accepts any printer then, and the name stays.
     const std::string model_id = preset_bundle->printers.get_edited_preset().get_printer_type(preset_bundle);
 
-    // If machine doesn't exist, create it first. The Orca agent never connects, so an entry saved
-    // under it holds no binding; re-insert it for the active agent, whose machine list can't see
-    // it otherwise. Entries bound by any other agent stay with that agent.
-    if (!existing || (existing->printer_agent_id == ORCA_PRINTER_AGENT_ID && agent_id != ORCA_PRINTER_AGENT_ID)) {
+    // LAN discovery recorded the firmware's own model code ("F012") for this host; keep it on
+    // the printer record so the agent can recognise the hardware family without matching names.
+    std::string model_code;
+    if (agent_id == CREALITYPRINT_PRINTER_AGENT_ID) {
+        const std::string host = Http::get_host_from_url(print_host);
+        if (!host.empty())
+            model_code = CrealityHostDiscovery::model_code_for_ip(host);
+        if (model_code.empty())
+            model_code = CrealityPrint::model_code_for(model_id.empty() ? preset.config.opt_string("printer_model") : model_id);
+    }
+
+    // If machine doesn't exist, create it first, or move it to the active agent
+    if (!existing || DeviceManager::local_machine_needs_rebind(*existing, agent_id)) {
         BBLocalMachine machine;
         machine.dev_id = dev_id;
         // We use dev_id as dev_ip to store the address (host:port)
         machine.dev_ip = dev_id;
         machine.dev_name = dev_id;
         machine.printer_type = model_id.empty() ? preset.config.opt_string("printer_model") : model_id;
+        machine.model_code   = model_code;
 
         existing = m_device_manager->insert_local_device(
             machine, "lan", "free", "", access_code);
@@ -4552,10 +4570,10 @@ void GUI_App::select_machine(const std::string& agent_id)
                (!existing->has_access_right() || existing->get_access_code() != access_code)) {
         existing->set_access_code(access_code);
     }
-    // Entries saved before held the model name; this printer's preset gives the id to repair them.
-    if (!model_id.empty() && existing->printer_agent_id == agent_id && existing->printer_type != model_id) {
-        existing->printer_type = model_id;
-        DeviceManager::update_local_machine(*existing, app_config);
+    m_device_manager->migrate_local_machine_model(*existing, agent_id, preset.config.opt_string("printer_model"), model_id);
+    if (!model_code.empty() && existing->model_code != model_code) {
+        existing->model_code = model_code;
+        m_device_manager->update_local_machine(*existing);
     }
     existing->local_use_ssl = boost::istarts_with(print_host, "https://");
     select_dev(dev_id);
@@ -5174,7 +5192,7 @@ void GUI_App::ShowUserLogin(bool show, const std::string& provider)
         try {
             delete login_dlg;
             auto cloud_agent = m_agent->get_cloud_agent(provider);
-            login_dlg        = new ZUserLogin(cloud_agent);
+            login_dlg        = new ZUserLogin(cloud_agent, provider);
             login_dlg->ShowModal();
         } catch (std::exception &) {
             ;
@@ -5256,15 +5274,25 @@ void GUI_App::force_menu_update()
 #endif //_MSW_DARK_MODE
 #endif //__WINDOWS__
 
+#if defined(_MSW_DARK_MODE) && defined(__WINDOWS__)
+static BOOL CALLBACK retheme_tooltip_window(HWND hwnd, LPARAM)
+{
+    wchar_t class_name[32] = {};
+    if (GetClassNameW(hwnd, class_name, int(std::size(class_name))) != 0 &&
+        std::wcscmp(class_name, L"tooltips_class32") == 0)
+        NppDarkMode::SetDarkExplorerTheme(hwnd);
+    return TRUE;
+}
+#endif
+
 void GUI_App::force_colors_update()
 {
 #ifdef _MSW_DARK_MODE
 #ifdef __WINDOWS__
     NppDarkMode::SetDarkMode(dark_mode());
-#if wxVERSION_NUMBER < 3300
-    if (WXHWND wxHWND = wxToolTip::GetToolTipCtrl())
-        NppDarkMode::SetDarkExplorerTheme((HWND)wxHWND);
-#endif
+
+    // Retheme existing native tooltips after switching light/dark mode.
+    EnumThreadWindows(GetCurrentThreadId(), retheme_tooltip_window, 0);
     NppDarkMode::SetDarkTitleBar(mainframe->GetHWND());
 
 
@@ -5327,7 +5355,7 @@ void GUI_App::load_project(wxWindow *parent, wxString& input_file) const
     input_file.Clear();
     wxFileDialog dialog(parent ? parent : GetTopWindow(),
         _L("Choose one file (3MF):"),
-        app_config->get_last_dir(), "",
+        from_u8(app_config->get_last_dir()), "",
         file_wildcards(FT_PROJECT), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 
     if (dialog.ShowModal() == wxID_OK)
@@ -5366,7 +5394,7 @@ void GUI_App::load_gcode(wxWindow* parent, wxString& input_file) const
     input_file.Clear();
     wxFileDialog dialog(parent ? parent : GetTopWindow(),
         _L("Choose one file (GCODE/3MF):"),
-        app_config->get_last_dir(), "",
+        from_u8(app_config->get_last_dir()), "",
         file_wildcards(FT_GCODE), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 
     if (dialog.ShowModal() == wxID_OK)
@@ -5491,6 +5519,7 @@ void GUI_App::request_user_logout(const std::string& provider/* = ORCA_CLOUD_PRO
 {
     if (m_agent && m_agent->is_user_login(provider)) {
         m_agent->user_logout(true, provider);
+        app_config->set_cloud_logged_in(m_agent->is_user_login(ORCA_CLOUD_PROVIDER));
 
         if (provider == get_printer_cloud_provider()) {
             m_agent->set_user_selected_machine("");
@@ -5585,7 +5614,8 @@ std::string GUI_App::handle_web_request(std::string cmd)
                 });
                 return "";
             }
-            if (app_config->get_stealth_mode() && stealth_blocked_login_commands.count(command_str)) {
+            // The setting only: an unfinished wizard must not block sign-in.
+            if (app_config->get_stealth_mode_setting() && stealth_blocked_login_commands.count(command_str)) {
                 CallAfter([this, command_str] {
                     MessageDialog dlg(mainframe,
                         _L("You are currently in Stealth Mode. To log into the Cloud, you need to disable Stealth Mode first."),
@@ -6210,6 +6240,8 @@ void GUI_App::on_cloud_web_session_minted(const std::string& state, uint64_t gen
 void GUI_App::on_user_login_handle(wxCommandEvent &evt)
 {
     if (!m_agent) { return; }
+    // Must precede the stealth check below.
+    app_config->set_cloud_logged_in(m_agent->is_user_login(ORCA_CLOUD_PROVIDER));
     if (app_config->get_stealth_mode()) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": stealth mode enabled, skipping cloud connection";
         return;

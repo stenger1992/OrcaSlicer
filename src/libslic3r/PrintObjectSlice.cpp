@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <boost/log/trivial.hpp>
 #include <limits>
 
@@ -974,8 +975,9 @@ void PrintObject::slice()
             << " object=" << this->model_object()->name;
         if (pcfg.belt_printer.value) {
 
+            // print_z must not include the plate origin, which GCodeWriter subtracts from XY only.
             Point inst_shift = this->instances().empty() ? Point(0, 0)
-                : this->instances().front().shift - this->center_offset();
+                : this->instances().front().shift_without_plate_offset() - this->center_offset();
             BOOST_LOG_TRIVIAL(trace) << "Belt global: object " << this->model_object()->name
                 << " instances=" << this->instances().size()
                 << " shift=(" << unscale<double>(inst_shift.x()) << ", " << unscale<double>(inst_shift.y()) << ")";
@@ -1275,8 +1277,10 @@ static void apply_ironing_painting(PrintObject &print_object, ThrowOnCancel thro
     });
 }
 
+// Returns whether any geometry moved to a fuzzy skin region, which is what makes an object print
+// painted fuzzy skin.
 template<typename ThrowOnCancel>
-void apply_fuzzy_skin_segmentation(PrintObject &print_object, ThrowOnCancel throw_on_cancel)
+bool apply_fuzzy_skin_segmentation(PrintObject &print_object, ThrowOnCancel throw_on_cancel)
 {
     // Returns fuzzy skin segmentation based on painting in the fuzzy skin painting gizmo.
     std::vector<std::vector<ExPolygons>> segmentation = fuzzy_skin_segmentation_by_painting(print_object, throw_on_cancel);
@@ -1288,7 +1292,9 @@ void apply_fuzzy_skin_segmentation(PrintObject &print_object, ThrowOnCancel thro
         bool       needs_merge { false };
     };
 
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, segmentation.size(), std::max(segmentation.size() / 128, size_t(1))), [&print_object, &segmentation, throw_on_cancel](const tbb::blocked_range<size_t> &range) {
+    std::atomic<bool> any_geometry_moved { false };
+
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, segmentation.size(), std::max(segmentation.size() / 128, size_t(1))), [&print_object, &segmentation, &any_geometry_moved, throw_on_cancel](const tbb::blocked_range<size_t> &range) {
         const auto &layer_ranges   = print_object.shared_regions()->layer_ranges;
         auto        it_layer_range = layer_range_first(layer_ranges, print_object.get_layer(int(range.begin()))->slice_z);
 
@@ -1340,6 +1346,7 @@ void apply_fuzzy_skin_segmentation(PrintObject &print_object, ThrowOnCancel thro
                     const int  target_region_id = it_fuzzy_skin_region->region->print_object_region_id();
                     ExPolygons stolen           = intersection_ex(parent_layer_region.slices.surfaces, fuzzy_skin_segmentation);
                     if (!stolen.empty()) {
+                        any_geometry_moved.store(true, std::memory_order_relaxed);
                         ByRegion &dst = by_region[target_region_id];
                         if (dst.expolygons.empty()) {
                             dst.expolygons = std::move(stolen);
@@ -1381,6 +1388,8 @@ void apply_fuzzy_skin_segmentation(PrintObject &print_object, ThrowOnCancel thro
             }
         }
     }); // end of parallel_for
+
+    return any_geometry_moved.load(std::memory_order_relaxed);
 }
 
 
@@ -1453,14 +1462,14 @@ void PrintObject::slice_volumes()
 
     this->apply_conical_overhang();
 
-    // Is any ModelVolume multi-material painted?
-    if (const auto& volumes = this->model_object()->volumes;
-        m_print->config().filament_diameter.size() > 1 && // BBS
-        std::find_if(volumes.begin(), volumes.end(), [](const ModelVolume* v) { return !v->mmu_segmentation_facets.empty(); }) != volumes.end()) {
+    // Painting splits its regions from the uncompensated slices, so XY size compensation is
+    // dropped where painting applies.
+    const bool mm_painting_applies    = print->config().filament_diameter.size() > 1 && this->is_mm_painted();
+    const bool has_xy_compensation    = m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f;
+    bool       fuzzy_painting_applies = false;
 
-        // If XY Size compensation is also enabled, notify the user that XY Size compensation
-        // would not be used because the object is multi-material painted.
-        if (m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f) {
+    if (mm_painting_applies) {
+        if (has_xy_compensation) {
             this->active_step_add_warning(
                 PrintStateBase::WarningLevel::CRITICAL,
                 L("An object's XY size compensation will not be used because it is also color-painted.\nXY Size "
@@ -1472,20 +1481,25 @@ void PrintObject::slice_volumes()
         apply_mm_segmentation(*this, [print]() { print->throw_if_canceled(); });
     }
 
-    // Is any ModelVolume fuzzy skin painted?
-    if (this->model_object()->is_fuzzy_skin_painted()) {
-        // If XY Size compensation is also enabled, notify the user that XY Size compensation
-        // would not be used because the object has custom fuzzy skin painted.
-        if (m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f) {
+    if (this->is_fuzzy_skin_painted()) {
+        BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - Fuzzy skin segmentation";
+        fuzzy_painting_applies = apply_fuzzy_skin_segmentation(*this, [print]() { print->throw_if_canceled(); });
+
+        // zs/tier1: the per-filament equidistant offset is dropped too, see get_region_equidistant_scaled below.
+        // Only the filaments that print an outer wall of this object count, with the same lookup as there.
+        const size_t num_filaments = print->config().filament_diameter.size();
+        const bool has_xy_equidistant = std::any_of(m_shared_regions->all_regions.begin(), m_shared_regions->all_regions.end(),
+            [print, num_filaments](const auto &region) {
+                const size_t idx = size_t(std::max(0, region->config().outer_wall_filament_id.value - 1));
+                return print->config().filament_xy_equidistant.get_at(idx >= num_filaments ? 0 : idx) != 0.;
+            });
+        if (fuzzy_painting_applies && (has_xy_compensation || has_xy_equidistant)) {
             this->active_step_add_warning(
                 PrintStateBase::WarningLevel::CRITICAL,
                 _u8L("An object has enabled XY Size compensation which will not be used because it is also fuzzy skin painted.\nXY Size "
                      "compensation cannot be combined with fuzzy skin painting.") +
                     "\n" + (_u8L("Object name")) + ": " + this->model_object()->name);
         }
-
-        BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - Fuzzy skin segmentation";
-        apply_fuzzy_skin_segmentation(*this, [print]() { print->throw_if_canceled(); });
     }
 
     // Is any ModelVolume ironing painted? Unlike the segmentations above this does not split regions,
@@ -1501,10 +1515,15 @@ void PrintObject::slice_volumes()
     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - make_slices in parallel - begin";
     {
         // Compensation value, scaled. Only applying the negative scaling here, as the positive scaling has already been applied during slicing.
+        const bool drop_xy_compensation = mm_painting_applies || fuzzy_painting_applies;
+        const auto xy_hole_scaled       = drop_xy_compensation ? scaled<float>(0.f) : scaled<float>(m_config.xy_hole_compensation.value);
+        const auto xy_contour_scaled    = drop_xy_compensation ? scaled<float>(0.f) : scaled<float>(m_config.xy_contour_compensation.value);
         const size_t num_extruders = print->config().filament_diameter.size();
-        const auto   xy_hole_scaled = (num_extruders > 1 && this->is_mm_painted()) ? scaled<float>(0.f) : scaled<float>(m_config.xy_hole_compensation.value);
-        const auto   xy_contour_scaled            = (num_extruders > 1 && this->is_mm_painted()) ? scaled<float>(0.f) : scaled<float>(m_config.xy_contour_compensation.value);
-        const auto   get_region_equidistant_scaled = [this, num_extruders](const PrintRegion &region) -> float {
+        const auto   get_region_equidistant_scaled = [this, num_extruders, fuzzy_painting_applies](const PrintRegion &region) -> float {
+            // zs/tier1: painted fuzzy skin is split off the uncompensated slices. An offset would grow the region
+            // inside into the painted band and trim the band from outside, so drop it as the XY compensation is.
+            if (fuzzy_painting_applies)
+                return 0.f;
             const int id = region.config().outer_wall_filament_id.value;
             const unsigned int extruder = (unsigned int)std::max(0, id - 1);
             const unsigned int idx = (extruder >= num_extruders) ? 0 : extruder;

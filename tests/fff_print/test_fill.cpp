@@ -25,6 +25,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@
 #include "libslic3r/Fill/FillGyroid.hpp"
 #include "libslic3r/Fill/AdaptiveInfillField.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/IntersectionPoints.hpp"
 #include "libslic3r/Layer.hpp"
@@ -1992,6 +1994,46 @@ TEST_CASE("Separated infill centers the sparse infill of each body on itself", "
         CHECK(unmatched > 0.5);
 }
 
+TEST_CASE("Solid infill preserves flow when coordinate rounding does not change spacing", "[Fill][Regression]")
+{
+    const InfillPattern pattern = GENERATE(ipRectilinear, ipMonotonic);
+    const bool adjust = GENERATE(false, true);
+    const double width = adjust ? 0.37 : 0.3;
+    const Flow flow(0.4f, 0.4f, 0.4f);
+    Surface surface(stInternalSolid, ExPolygon(Polygon({
+        Point::new_scale(0, 0), Point::new_scale(20, 0),
+        Point::new_scale(20, width), Point::new_scale(0, width)})));
+
+    std::unique_ptr<Fill> filler(Fill::new_from_type(pattern));
+    filler->set_bounding_box(BoundingBox(Point::new_scale(0, 0), Point::new_scale(20, width)));
+    filler->angle = 0.f;
+    filler->fixed_angle = true;
+    filler->spacing = flow.spacing();
+    // Let a line fit even in the region narrower than its spacing.
+    filler->overlap = 0.05;
+    FillParams params;
+    params.density = 1.f;
+    params.dont_adjust = false;
+    params.extrusion_role = erSolidInfill;
+    params.flow = flow;
+
+    ExtrusionEntityCollection fills;
+    REQUIRE_NOTHROW(filler->fill_surface_extrusion(&surface, params, fills.entities));
+    REQUIRE_FALSE(fills.entities.empty());
+    if (adjust)
+        CHECK(filler->spacing > flow.spacing());
+    else
+        CHECK_THAT(filler->spacing, Catch::Matchers::WithinAbs(flow.spacing(), 1e-10));
+
+    const Flow fitted = flow.with_spacing(float(filler->spacing));
+    size_t paths = 0;
+    for_each_extrusion_path(fills, [&paths, &fitted](const ExtrusionPath &path) {
+        ++paths;
+        CHECK_THAT(path.width, Catch::Matchers::WithinAbs(fitted.width(), 1e-6));
+    });
+    CHECK(paths > 0);
+}
+
 TEST_CASE("Separated infill centers monotonic and rectilinear bridges on each body", "[Fill][InternalBridge][Regression]")
 {
     // Orca: Bridges use the Monotonic pattern below monotonic top surfaces and Rectilinear otherwise.
@@ -2102,6 +2144,63 @@ TEST_CASE("Adaptive infill of a modifier leaves the density of the other regions
     };
     CHECK(unmatched_between_prints(print, print_sparse, erInternalInfill, {rect(3, 3, 27, 27), rect(43, 3, 52, 27)}) < 0.02);
     CHECK(unmatched_between_prints(print, print_dense, erInternalInfill, {rect(58, 3, 67, 27)}) < 0.02);
+}
+
+TEST_CASE("Sparse infill of a modifier is extruded at the modifier's flow ratio", "[Fill][Regression]")
+{
+    const bool other_flow_ratios = GENERATE(false, true);
+    CAPTURE(other_flow_ratios);
+    auto config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"set_other_flow_ratios", other_flow_ratios},
+                                   {"sparse_infill_flow_ratio", 1},
+                                   {"sparse_infill_pattern", "rectilinear"},
+                                   {"sparse_infill_density", "20%"},
+                                   {"top_shell_layers", 0},
+                                   {"bottom_shell_layers", 0},
+                                   {"top_shell_thickness", 0},
+                                   {"bottom_shell_thickness", 0},
+                                   {"layer_height", 0.2},
+                                   {"initial_layer_print_height", 0.2},
+                                   {"use_relative_e_distances", 1},
+                                   {"enable_arc_fitting", "disabled"}});
+    // Orca: A modifier over the right half (x > 15) of a 30 mm cube changes only the sparse infill flow ratio,
+    // so its fill would otherwise share the left half's.
+    constexpr double modifier_ratio = 1.5;
+    DynamicPrintConfig modifier_config;
+    modifier_config.set_deserialize_strict({{"sparse_infill_flow_ratio", modifier_ratio}});
+    TriangleMesh modifier = make_cube(20, 40, 10);
+    modifier.translate(15, -5, -2);
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({make_cube(30, 30, 4)}, print, model, config, nullptr, false);
+    model.objects.front()->add_volume(std::move(modifier), ModelVolumeType::PARAMETER_MODIFIER, false)->config.apply(modifier_config);
+    print.apply(model, config);
+    const std::string gcode = Slic3r::Test::gcode(print);
+
+    // Orca: E per mm of the sparse infill moves left (0) and right (1) of the modifier's edge, 2 mm clear of it,
+    // above the first layer, whose own line width and flow ratio apply to all of it.
+    std::array<double, 2> length{0., 0.}, extruded{0., 0.};
+    bool sparse = false;
+    GCodeReader reader;
+    reader.apply_config(config);
+    reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view comment = line.comment();
+        if (comment.rfind("TYPE:", 0) == 0)
+            sparse = comment == "TYPE:Sparse infill";
+        // Orca: Unretractions extrude in place and belong to neither side.
+        if (!sparse || !line.extruding(self) || line.dist_XY(self) <= 0.f || self.z() < 0.3)
+            return;
+        const double x_min = std::min(self.x(), line.new_X(self)), x_max = std::max(self.x(), line.new_X(self));
+        if (x_max >= 13. && x_min <= 17.)
+            return;
+        const size_t side = x_min > 17.;
+        length[side] += line.dist_XY(self);
+        extruded[side] += line.dist_E(self);
+    });
+    REQUIRE(length[0] > 0.);
+    REQUIRE(length[1] > 0.);
+    const double expected = other_flow_ratios ? modifier_ratio : 1.;
+    CHECK_THAT((extruded[1] / length[1]) / (extruded[0] / length[0]), Catch::Matchers::WithinRel(expected, 0.01));
 }
 
 // Length of the sparse infill of the first object over the layers with print_z in [z_min, z_max], inside clip.
